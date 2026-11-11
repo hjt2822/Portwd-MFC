@@ -6,6 +6,8 @@
 #include <string.h>
 static pf_sftp_snapshot snap;
 static int failures;
+static pf_sftp_snapshot incremental;
+static pf_sftp_snapshot missed_disconnect;
 static void check(int ok,const char *name) { printf("%s %s\n",ok?"ok":"FAIL",name); if(!ok)failures++; }
 static int wait_idle(void) { DWORD start=GetTickCount(); do { pf_sftp_get_snapshot(&snap); if(snap.connected&&!snap.busy)return 1; Sleep(10); } while(GetTickCount()-start<15000); return 0; }
 static void write_local(const wchar_t *path,const void *buf,DWORD size) { DWORD n; HANDLE h=CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,0,NULL); WriteFile(h,buf,size,&n,NULL); CloseHandle(h); }
@@ -23,6 +25,17 @@ int main(void) {
     pf_sftp_initialize(); check(!pf_sftp_connect(&o),"independent SFTP connects"); ready=wait_idle(); check(ready,"initial protocol directory listing completes");
     if(ready) {
         check(snap.count==2&&!strcmp(snap.path,"/"),"names types and canonical path returned");
+        check(pf_sftp_refresh_snapshot(&incremental,1)==1 &&
+            incremental.count==snap.count && !strcmp(incremental.entries[0].name,snap.entries[0].name),
+            "forced refresh includes directory entries");
+        strcpy(incremental.entries[0].name,"unchanged-entry-sentinel");
+        check(pf_sftp_refresh_snapshot(&incremental,0)==0 &&
+            !strcmp(incremental.entries[0].name,"unchanged-entry-sentinel"),
+            "unchanged directory does not copy entries");
+        check(!pf_sftp_request(1,"/",NULL)&&wait_idle() &&
+            pf_sftp_refresh_snapshot(&incremental,0)==1 &&
+            !strcmp(incremental.entries[0].name,snap.entries[0].name),
+            "new listing refreshes directory entries");
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,"hello",5),"real SFTP download matches bytes");
         write_local(local,payload,512*1024);
         check(!pf_sftp_request(3,"/new.bin",local)&&wait_idle(),"real SFTP upload completes");
@@ -30,16 +43,55 @@ int main(void) {
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,payload,512*1024),"uploaded binary survives short-read download");
         write_local(local,"preserve",8);
         check(!pf_sftp_request(2,"/denied",local)&&wait_idle()&&equals(local,"preserve",8),"remote open error preserves existing destination");
-        pf_sftp_request(2,"/sample.bin",local); Sleep(40); pf_sftp_cancel();
-        check(wait_idle()&&equals(local,"preserve",8),"cancel download preserves destination");
+        {
+            DWORD start;
+            int paused=0;
+            pf_mock_sshd_sftp_pause_reads(server,1);
+            check(!pf_sftp_request(2,"/sample.bin",local),"cancel fixture download accepted");
+            start=GetTickCount();
+            do {
+                paused=pf_mock_sshd_sftp_read_paused(server);
+                if(paused) break;
+                Sleep(1);
+            } while(GetTickCount()-start<2000);
+            check(paused,"download reaches held READ response before cancellation");
+            pf_sftp_cancel();
+            pf_mock_sshd_sftp_pause_reads(server,0);
+            check(wait_idle()&&equals(local,"preserve",8),"cancel download preserves destination");
+        }
         check(!pf_sftp_request(1,"/missing",NULL)&&wait_idle(),"listing error returns idle");
         write_local(local,"replacement",11); pf_sftp_request(3,"/sample.bin",local);
         { DWORD start=GetTickCount(); do { pf_sftp_get_snapshot(&snap); if(snap.overwrite)break; Sleep(10); } while(GetTickCount()-start<5000); }
-        check(snap.overwrite,"existing upload requires overwrite decision"); pf_sftp_confirm(0); check(wait_idle(),"reject overwrite returns idle");
+        check(snap.overwrite,"existing upload requires overwrite decision");
+        check(pf_sftp_refresh_snapshot(&incremental,0)==0 &&
+            incremental.busy && incremental.overwrite &&
+            incremental.sequence==snap.sequence,
+            "status-only refresh publishes overwrite decision without listing copy");
+        pf_sftp_confirm(0); check(wait_idle(),"reject overwrite returns idle");
+        check(pf_sftp_refresh_snapshot(&incremental,0)==0 &&
+            !incremental.busy && !incremental.overwrite,
+            "status-only refresh clears overwrite decision after rejection");
         pf_sftp_request(3,"/sample.bin",local);
         { DWORD start=GetTickCount(); do { pf_sftp_get_snapshot(&snap); if(snap.overwrite)break; Sleep(10); } while(GetTickCount()-start<5000); }
         pf_sftp_confirm(1); check(wait_idle(),"confirmed upload completes");
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,"replacement",11),"confirmed overwrite verified through protocol");
+    }
+    pf_sftp_get_snapshot(&missed_disconnect);
+    strcpy(missed_disconnect.entries[0].name,"prior-session-sentinel");
+    pf_sftp_disconnect();
+    check(pf_sftp_refresh_snapshot(&incremental,0)==1 &&
+        !incremental.connected && incremental.count==0 && !incremental.path[0],
+        "disconnect refresh clears directory metadata");
+    {
+        unsigned disconnected_sequence=incremental.sequence;
+        check(!pf_sftp_connect(&o)&&wait_idle(),"SFTP reconnect completes");
+        check(pf_sftp_refresh_snapshot(&incremental,0)==1 &&
+            incremental.sequence==disconnected_sequence+2u && incremental.connected &&
+            incremental.count==snap.count && !strcmp(incremental.path,snap.path),
+            "reconnect advances generation for reset and initial listing");
+        check(pf_sftp_refresh_snapshot(&missed_disconnect,0)==1 &&
+            !strcmp(missed_disconnect.entries[0].name,snap.entries[0].name),
+            "consumer that missed disconnect refreshes prior-session entries");
     }
     pf_sftp_destroy(); pf_mock_sshd_stop(server); DeleteFileW(local); DeleteFileW(hosts); RemoveDirectoryW(dir); free(payload); WSACleanup();
     printf("%d failure(s)\n",failures); return failures?1:0;

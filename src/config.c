@@ -681,11 +681,13 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
         }
     }
 
-    if (fflush(f) != 0 || fclose(f) != 0) {
+    {
+        int flush_failed = fflush(f) != 0;
+        int close_failed = fclose(f) != 0;
         f = NULL;
-        goto out;
+        if (flush_failed || close_failed)
+            goto out;
     }
-    f = NULL;
 
     if (!MoveFileExW(tmp_path, ini_path,
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))

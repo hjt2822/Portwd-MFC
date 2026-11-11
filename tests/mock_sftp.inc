@@ -1,7 +1,8 @@
 /* Fixed in-memory SFTP v3 fixture. No server-provided path touches disk. */
 #define WITH_SERVER 1
 #include <libssh/sftp.h>
-static void mock_sftp(ssh_session session,ssh_channel channel,volatile LONG *stopping)
+static void mock_sftp(ssh_session session,ssh_channel channel,volatile LONG *stopping,
+                      volatile LONG *pause_read,volatile LONG *read_paused)
 {
     sftp_session s;
     unsigned char *data=calloc(1,2*1024*1024);
@@ -37,6 +38,14 @@ static void mock_sftp(ssh_session session,ssh_channel channel,volatile LONG *sto
             if(!strcmp(path,"/new.bin")) sftp_reply_status(m,SSH_FX_NO_SUCH_FILE,"new"); else sftp_reply_attr(m,&attr);
             break;
         case SSH_FXP_READ:
+            if(InterlockedCompareExchange(pause_read,0,0)) {
+                DWORD start=GetTickCount();
+                InterlockedExchange(read_paused,1);
+                while(InterlockedCompareExchange(pause_read,0,0) &&
+                      !InterlockedCompareExchange(stopping,0,0) &&
+                      GetTickCount()-start<5000) Sleep(1);
+                InterlockedExchange(read_paused,0);
+            }
             if(m->offset>=length) sftp_reply_status(m,SSH_FX_EOF,"end");
             else { size_t n=length-(size_t)m->offset; if(n>m->len)n=m->len; if(n>777)n=777; Sleep(2); sftp_reply_data(m,data+(size_t)m->offset,(int)n); }
             break;

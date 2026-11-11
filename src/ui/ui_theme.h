@@ -11,7 +11,7 @@ typedef enum {
 } pf_theme_kind;
 
 /* Colour, font and metric tokens for the Win32 shell. Values mirror the
-   prototype tokens in ui/prototype.html; drawing code must not hard-code
+   design tokens of the original UI prototype; drawing code must not hard-code
    colours. All sizes are logical pixels at 96 DPI and go through pf_ui_px(). */
 typedef struct {
     UINT dpi;

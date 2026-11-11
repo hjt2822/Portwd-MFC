@@ -61,21 +61,21 @@
 2. `ui_main.c` 已达 5187 行，规则表/终端/设置浮层可拆为独立翻译单元，降低单文件耦合（纯结构建议）。
 3. `pf_ui_sftp_poll` 100ms 全量快照拷贝（`pf_sftp_snapshot` 约 8MB 含 2048×1024B 条目）→ 内存带宽可感知；建议快照内仅存目录页所需字段或改事件驱动。
 4. exec 输出 4KiB 上限 + 20s 超时、direct open 32 并发、每连接 relay 4×64KiB —— 上限设置合理，防资源耗尽。
-5. `third_party/src` 中 341MB 未引用压缩包（openssl、strawberry-perl、2 个 perl 模块）不影响运行，但显著增大工作区；删除属文件清理决策，见 §5。
+5. `third_party/src` 中 341MB 未引用压缩包（openssl、strawberry-perl、2 个 perl 模块）不影响运行，但显著增大工作区；已于 2026-11-11 清理，见 §5。
 
-## 5. 冗余文件清单（核查结论：**本次一律不删除**，仅供决策）
+## 5. 冗余文件清单（2026-11-11 已按确认结果处置）
 
-| 路径 | 类型 | 体积 | 依据 |
+| 路径 | 类型 | 体积 | 处置 |
 |---|---|---|---|
-| `third_party/src/openssl-3.5.9.tar.gz` | 未引用 | 51 MB | 构建只用 mbedTLS（CMakeLists、build_deps.sh、third_party_msvc.cmake 均无 openssl 引用） |
-| `third_party/src/strawberry-perl-portable.zip` | 未引用 | 290 MB | 无任何脚本引用；仅为历史构建 openssl 时遗留 |
-| `third_party/src/Locale-Maketext-Simple-0.21.tar.gz`、`Params-Check-0.38.tar.gz` | 未引用 | 21 KB | 同上（perl 模块） |
-| `third_party/src/mbedtls-3.6.7.tar.bz2` | 重复 | 5.2 MB | `.tar.gz` 同版本已被 CMake 使用；`build_deps.sh:66` 用 bz2，故二选一保留并统一 |
-| `build/` 整体（含 deps/tools 两份 strawberry-perl 解包） | 生成产物 | ≈3.3 GB | 可随时由 cmake+build_deps.sh 重建；清理可回收 99% 空间，但不属于源码 |
-| `ui/*.py`、`ui/sftp-preview.check.js`、`ui/sftp-preview.template.html` | 一次性脚本 | 46 KB | 仅服务 SFTP 界面开发期；原型已落地到 src/ui，可归档 |
-| `tests/sftp_ui_preview.c`、`tools/probe_ssh.c` | 保留 | — | sftp_ui_preview 是隔离预览工具、probe_ssh 是 M0 验收工具；均无害且被 CMakeLists 引用 |
+| `third_party/src/openssl-3.5.9.tar.gz` | 未引用 | 51 MB | 已删除（构建只用 mbedTLS） |
+| `third_party/src/strawberry-perl-portable.zip` | 未引用 | 290 MB | 已删除（历史构建 openssl 遗留） |
+| `third_party/src/Locale-Maketext-Simple-0.21.tar.gz`、`Params-Check-0.38.tar.gz` | 未引用 | 21 KB | 已删除（perl 模块） |
+| `third_party/src/mbedtls-3.6.7.tar.bz2` | 重复 | 5.2 MB | 保留（`build_deps.sh` 使用 bz2） |
+| `build/` 整体（含 deps/tools 两份 strawberry-perl 解包） | 生成产物 | ≈2.2 GB | 已删除，并加入 `.gitignore` |
+| `ui/*.py`、`ui/sftp-preview.check.js`、`ui/sftp-preview.template.html`、`ui/prototype.html`、`design-system-sftp/` | 一次性脚本/设计稿 | 46 KB | 已删除（界面实现已落地到 `src/ui`） |
+| `tests/sftp_ui_preview.c`、`tools/probe_ssh.c` | 保留 | — | 保留（被 `CMakeLists.txt` 引用） |
 
-> 处置原则（与目标一致）：删除前需逐项人工确认；建议仅对 `build/` 与 `third_party/src` 未引用包操作，且在确认“重建能力可用”后再执行。
+> 处置原则：删除前逐项人工确认。本次已对 `build/` 与未引用归档、一次性脚本执行删除；`tests/`、`tools/` 下的 C 代码全部保留。
 
 ## 6. 验证与回滚
 

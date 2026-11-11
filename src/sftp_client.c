@@ -1,6 +1,7 @@
 #include "sftp_client.h"
 #include <libssh/sftp.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -173,7 +174,14 @@ void pf_sftp_destroy(void) { pf_sftp_disconnect(); CloseHandle(wake); DeleteCrit
 int pf_sftp_connect(const pf_ssh_options *opt) {
     pf_ssh_callbacks cb={0};
     if(client) return -1;
-    EnterCriticalSection(&lock); memset(&view,0,sizeof(view)); snprintf(view.detail,sizeof(view.detail),"SFTP 连接中…"); LeaveCriticalSection(&lock);
+    EnterCriticalSection(&lock);
+    {
+        unsigned next_sequence=view.sequence+1;
+        memset(&view,0,sizeof(view));
+        view.sequence=next_sequence;
+    }
+    snprintf(view.detail,sizeof(view.detail),"SFTP 连接中…");
+    LeaveCriticalSection(&lock);
     InterlockedExchange(&cancelled,0); cb.run_service=service; cb.on_state=connection_state;
     return pf_ssh_start(&client,opt,&cb,NULL);
 }
@@ -183,6 +191,16 @@ void pf_sftp_disconnect(void) {
 }
 void pf_sftp_get_snapshot(pf_sftp_snapshot *out) {
     EnterCriticalSection(&lock); *out=view; LeaveCriticalSection(&lock);
+}
+int pf_sftp_refresh_snapshot(pf_sftp_snapshot *out, int force_entries) {
+    int changed;
+    EnterCriticalSection(&lock);
+    changed=force_entries || out->sequence!=view.sequence ||
+        out->connected!=view.connected || out->count!=view.count;
+    if (changed) *out=view;
+    else memcpy(out,&view,offsetof(pf_sftp_snapshot,entries));
+    LeaveCriticalSection(&lock);
+    return changed;
 }
 int pf_sftp_request(int kind,const char *remote,const wchar_t *local) {
     int rc=-1;

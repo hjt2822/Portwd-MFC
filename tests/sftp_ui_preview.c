@@ -9,6 +9,9 @@
 #include "../src/ui/ui_sftp.h"
 static pf_sftp_snapshot sample;
 void pf_sftp_get_snapshot(pf_sftp_snapshot *out) { *out=sample; }
+int pf_sftp_refresh_snapshot(pf_sftp_snapshot *out,int force_entries) {
+    (void)force_entries; *out=sample; return 1;
+}
 void pf_sftp_confirm(int yes) { (void)yes; }
 void pf_sftp_cancel(void) { sample.busy=0; strcpy(sample.detail,"操作已取消"); }
 int pf_sftp_request(int kind,const char *path,const wchar_t *local) { (void)kind;(void)path;(void)local;return 0; }
@@ -74,5 +77,16 @@ int main(void) {
         }
         save_bitmap(w,i);
     }
-    DestroyWindow(w);pf_theme_shutdown();puts("SFTP UI acceptance: 6 renders; selection states and control bounds passed");return 0;
+    /* UINT_MAX is a valid generation, including after panel recreation. */
+    sample.connected=1; sample.count=1; sample.sequence=~0u;
+    strcpy(sample.entries[0].name,"generation-wrap-entry");
+    GetClientRect(w,&r); pf_ui_sftp_layout(w,r,1); pf_ui_sftp_poll();
+    {
+        HWND panel=FindWindowExW(w,NULL,L"PortFwdSftpPanel",NULL);
+        DestroyWindow(panel);
+        pf_ui_sftp_layout(w,r,1); pf_ui_sftp_poll();
+        panel=FindWindowExW(w,NULL,L"PortFwdSftpPanel",NULL);
+        assert(panel && ListView_GetItemCount(GetDlgItem(panel,8107))==1);
+    }
+    DestroyWindow(w);pf_theme_shutdown();puts("SFTP UI acceptance: 6 renders; selection states, control bounds and generation-wrap recreation checked");return 0;
 }

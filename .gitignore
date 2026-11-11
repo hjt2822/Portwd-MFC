@@ -3,3 +3,6 @@ build/
 *.obj
 *.pdb
 *.ilk
+
+# 本地审查报告与回滚资料
+.audit/

@@ -28,4 +28,9 @@ int pf_mock_sshd_connections(pf_mock_sshd *s);
 int pf_mock_sshd_drop_client(pf_mock_sshd *s);
 int pf_mock_sshd_shell_pty(pf_mock_sshd *s, unsigned *cols, unsigned *rows);
 
+/* Hold the next SFTP READ response until resumed (bounded to 5 seconds).
+   Set pause before requesting a download, wait for paused, cancel, then resume. */
+void pf_mock_sshd_sftp_pause_reads(pf_mock_sshd *s, int pause);
+int pf_mock_sshd_sftp_read_paused(pf_mock_sshd *s);
+
 #endif /* PF_MOCK_SSHD_H */

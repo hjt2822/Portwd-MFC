@@ -52,6 +52,8 @@ struct pf_mock_sshd {
     volatile LONG shell_pty_seen;
     volatile LONG shell_cols;
     volatile LONG shell_rows;
+    volatile LONG sftp_pause_read;
+    volatile LONG sftp_read_paused;
     struct listen_forward forwards[8];
     unsigned forward_count;
     struct relay_conn relays[16];
@@ -502,7 +504,8 @@ static void handle_client(pf_mock_sshd *s, socket_t fd)
             ssh_channel ch = ssh_message_channel_request_channel(msg);
             ssh_message_channel_request_reply_success(msg);
             ssh_message_free(msg);
-            mock_sftp(session, ch, &s->stopping);
+            mock_sftp(session, ch, &s->stopping,
+                      &s->sftp_pause_read, &s->sftp_read_paused);
             break;
         } else if (authed && ssh_message_type(msg) == SSH_REQUEST_CHANNEL &&
                    ssh_message_subtype(msg) == SSH_CHANNEL_REQUEST_EXEC) {
@@ -702,6 +705,18 @@ int pf_mock_sshd_shell_pty(pf_mock_sshd *s, unsigned *cols, unsigned *rows)
     *cols = (unsigned)InterlockedCompareExchange(&s->shell_cols, 0, 0);
     *rows = (unsigned)InterlockedCompareExchange(&s->shell_rows, 0, 0);
     return 0;
+}
+
+void pf_mock_sshd_sftp_pause_reads(pf_mock_sshd *s, int pause)
+{
+    if (s != NULL)
+        InterlockedExchange(&s->sftp_pause_read, pause != 0);
+}
+
+int pf_mock_sshd_sftp_read_paused(pf_mock_sshd *s)
+{
+    return s != NULL &&
+        InterlockedCompareExchange(&s->sftp_read_paused, 0, 0) != 0;
 }
 
 int pf_mock_sshd_connections(pf_mock_sshd *s)

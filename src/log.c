@@ -80,13 +80,14 @@ int pf_log_open(const wchar_t *path)
     if (g_file != NULL)
         fclose(g_file);
     g_file = f;
-    LeaveCriticalSection(&g_lock);
-
+    /* Publish the file and initialize its BOM under the same lock: concurrent
+       writers must not precede the BOM, and close must not invalidate f. */
     if (fresh) {
         static const char bom[] = "\xEF\xBB\xBF";
         fwrite(bom, 1, sizeof(bom) - 1, f);
         fflush(f);
     }
+    LeaveCriticalSection(&g_lock);
     return 0;
 }
 

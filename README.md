@@ -37,7 +37,13 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 | `StartMinimized/AutoStart/AutoReconnect/Theme` | 界面行为（自启写 `HKCU\...\Run`） |
 | `TerminalFont/TerminalFontPx/TerminalHighlight/TerminalScheme` | 终端外观 |
 
-主机密钥采用 TOFU：首次连接写入 `%USERPROFILE%\.ssh\known_hosts`，密钥变更即拒绝，无“忽略”入口。
+主机密钥采用 TOFU：首次连接尝试写入 `%USERPROFILE%\.ssh\known_hosts`，已记录密钥变更时拒绝连接，无“忽略”入口。当前实现写入失败后只记录警告并继续认证，因此必须保证该文件可持久化，避免反复首次信任；失败策略调整需要明确产品行为并补充回归验证。
+
+## 当前维护记录
+
+本轮增量优化、审查覆盖限制、清理依据、验证与回滚方法见 [OPTIMIZATION.md](OPTIMIZATION.md)。
+完整逐文件作用见 [FILES.md](FILES.md)，逐项列出 302 个原有 Git 跟踪文件及本轮新增文档。
+下文按模块导航；历史构建结果不代表本轮重新执行。
 
 ## 目录与逐文件说明
 
@@ -47,7 +53,7 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 |---|---|
 | `CMakeLists.txt` | 构建定义：pf_core 静态库、portfwd GUI、全部测试与手工工具；MinGW/MSVC 双分支 |
 | `DESIGN.md` | 架构决策、线程所有权规则、里程碑与历次验收记录（最完整的项目文档） |
-| `cfg.ini` | 用户配置样例/实际配置（DPAPI 密文与本机用户绑定，换机不可解） |
+| `cfg.ini` | 已跟踪的本机配置，可能含连接信息及用户绑定密文；发布前需检查，不应直接当作公开样例 |
 | `README.md` | 本文件 |
 
 ### src/ — 核心与数据面
@@ -65,7 +71,7 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 | `relay.c/.h` | 每连接 SPSC 无锁环形队列（4×64KiB），引用计数、EOF/错误/唤醒原语 |
 | `terminal.c/.h` | libvterm 封装：UTF-8、alt-screen、回滚缓冲（zlib 压缩行、16MiB 上限）、尺寸变更 |
 | `terminal_highlight.c/.h` | 终端语法着色：ls -l 行解析（权限/日期校验）、ERROR/WARN 等关键词 |
-| `sftp_client.c/.h` | 独立 SFTP 会话（run_service 独占）：目录列举（2048 项上限）、上传/下载（32KiB 块、临时文件+原子改名、覆盖确认）、取消 |
+| `sftp_client.c/.h` | 独立 SFTP 会话（run_service 独占）：目录列举（2048 项上限）、上传/下载（32KiB 块、临时文件+原子改名、覆盖确认）、取消；增量快照接口在目录未变时只复制状态头，保留原完整快照接口 |
 | `log.c/.h` | 线程安全文件日志：4MiB 启动轮转、四级过滤、UI sink 异步投递；约定不写密码/密钥/通道内容 |
 | `util.c/.h` | UTF-8↔UTF-16/ACP 转换、文本读取（1MiB 上限）、exe 目录与路径拼接 |
 
@@ -106,20 +112,20 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 | `inspect_config.c` | cfg.ini 解析诊断（不打印密码本身） |
 | `mock_run.c` | 启动 mock sshd 供 GUI 手工验收（内置测试口令 s3cret，仅回环） |
 
-### ui/ — 设计原型与一次性脚本
+### ui/ — 界面实施计划
 
 | 文件 | 作用 |
 |---|---|
-| `prototype.html` | UI 视觉原型（HTML/JS，非产品代码） |
 | `WIN32_UI_PLAN.md` | P0–P7 界面实施计划与验收口径 |
-| `sftp-preview.template.html`、`build_sftp_design.py`、`implement_sftp_a.py`、`run_sftp_build.py`、`sftp-preview.check.js` | SFTP 界面开发期的一次性生成/校验脚本（设计系统输出到 `design-system-sftp/`；改完界面后可归档） |
+
+> 设计原型 `prototype.html`、SFTP 界面的一次性生成/校验脚本与 `design-system-sftp/` 已于 2026-11-11 清理；界面实现以 `src/ui/` 为准。
 
 ### res/ 与 cmake/
 
 | 文件 | 作用 |
 |---|---|
-| `res/portfwd.rc` | 图标 + 版本资源；注意 manifest 引用行当前被注释（见审计报告） |
-| `res/portfwd.manifest` | PerMonitorV2 DPI + Win10/11 声明（当前未嵌入 exe） |
+| `res/portfwd.rc` | 图标 + 版本资源 + manifest 引用（`1 24 "portfwd.manifest"`，PerMonitorV2/DPI 声明随 exe 嵌入） |
+| `res/portfwd.manifest` | PerMonitorV2 DPI、Common-Controls v6 与 Win10/11 声明，由资源脚本引用；实际产物是否包含须检查本次构建 |
 | `res/portfwd.ico` | 应用图标（16–256 多尺寸） |
 | `cmake/third_party_msvc.cmake` | MSVC 下从源码重建三方库并接线（CMP0091、CMake4 兼容、mbedTLS 线程后端） |
 | `cmake/mbedtls_msvc_config.h` | mbedTLS 用户配置：`MBEDTLS_THREADING_ALT`（libssh winlocks 必需） |
@@ -127,14 +133,6 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 ### 其他目录
 
 - `third_party/`：预编译库（libssh/mbedtls/zlib 的 include+lib）+ `src/` 官方源码包 + `libvterm/` 源码。
-  其中 `src/openssl-3.5.9.tar.gz`（51MB）、`src/strawberry-perl-portable.zip`（290MB）及两个 perl 模块包**不被任何构建脚本引用**，属清理候选（见审计报告，未经确认不删除）。
-- `build/`：全部为生成产物（含依赖解包副本与截图），可整体重建；`build/deps` 与 `build/tools` 下各有一份 strawberry-perl 解包（共约 2.2GB）。
-- `design-system-sftp/`：`ui/build_sftp_design.py` 生成的设计 token 文档。
+  `src/` 只保留构建实际引用的归档（zlib、mbedTLS、libssh）；openssl、strawberry-perl 及两个 perl 模块包已于 2026-11-11 清理。
+- `build/`：CMake 生成目录，已列入 `.gitignore`，不纳入版本控制，可随时重建。
 
-## 维护要点
-
-1. **线程所有权不可违反**（DESIGN.md §4）：libssh 只在会话线程；socket 只在 IOCP 线程；GUI 只收 `WM_APP_*`。
-2. 修改 `forward.c` 规则逻辑时保持 revoke/epoch 语义：通道持有捕获值，`slot_reset` 递增计数使旧通道失效。
-3. 密码仅存于：DPAPI 密文（cfg.ini）、`g_config.password`、`g_password_view`、UI 编辑框；释放前必须 `SecureZeroMemory`。
-4. 新增日志行不得包含密码、私钥、通道内容；错误文案映射见 `ui_main.c` `detail` 解析。
-5. 回滚基线：源码 SHA256 清单与修改前二进制副本保存于审计运行目录（`SECURITY-AUDIT.md` 附路径）。

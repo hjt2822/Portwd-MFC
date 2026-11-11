@@ -463,22 +463,26 @@ static void socks_listener_close(pf_forward_manager *m)
     }
 }
 
-/* Drops every client still in handshake (or one whose SSH result was already
-   consumed). Pending clients must all have a result by now: pf_ssh_stop()
-   delivers one for every accepted pf_ssh_direct_open(). */
+/* The SOCKS thread is joined before this call. A timed-out cancellation may
+   still own tokens: retain those entries until a result is published or the
+   SSH thread is joined during final shutdown. */
 static void socks_conns_free(pf_forward_manager *m)
 {
-    socks_conn *c = m->socks_conns;
+    socks_conn **link = &m->socks_conns;
 
-    m->socks_conns = NULL;
-    m->socks_count = 0;
-    while (c != NULL) {
-        socks_conn *next = c->next;
+    while (*link != NULL) {
+        socks_conn *c = *link;
+        LONG result = InterlockedCompareExchange(&c->result, 0, 0);
 
-        if (InterlockedCompareExchange(&c->result, 0, 0) <= 0)
+        if (c->pending && result == 0) {
+            link = &c->next;
+            continue;
+        }
+        *link = c->next;
+        if (result <= 0)
             closesocket(c->socket);
         free(c);
-        c = next;
+        m->socks_count--;
     }
 }
 

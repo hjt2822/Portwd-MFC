@@ -15,7 +15,8 @@
    The public interface and SFTP worker ownership remain unchanged. */
 static HWND parent_window, panel_window, header_window, controls[11];
 static pf_sftp_snapshot snapshot;
-static unsigned sequence = ~0u;
+static unsigned sequence;
+static int needs_full_refresh = 1;
 static int prompted, current_theme = -1;
 static UINT current_dpi;
 static HBRUSH input_brush;
@@ -381,7 +382,8 @@ static LRESULT CALLBACK panel_proc(HWND window,UINT msg,WPARAM wp,LPARAM lp)
         if (row_spacing) ImageList_Destroy(row_spacing);
         row_spacing=NULL; hovered_button=NULL; header_window=NULL; hovered_row=-1;
         DeleteObject(input_brush); input_brush=NULL; panel_window=NULL;
-        memset(controls,0,sizeof(controls)); current_theme=-1; current_dpi=0; sequence=~0u;
+        memset(controls,0,sizeof(controls)); current_theme=-1; current_dpi=0;
+        needs_full_refresh=1;
         return 0;
     }
     return DefWindowProcW(window,msg,wp,lp);
@@ -392,9 +394,11 @@ void pf_ui_sftp_poll(void)
     int old_connected=snapshot.connected,old_busy=snapshot.busy;
     unsigned long long old_done=snapshot.done,old_total=snapshot.total;
     char old_detail[512]; wchar_t text[PF_SFTP_PATH];
-    strcpy(old_detail,snapshot.detail); pf_sftp_get_snapshot(&snapshot);
     if(!controls[0]) return;
-    if(sequence!=snapshot.sequence || old_connected!=snapshot.connected) {
+    strcpy(old_detail,snapshot.detail);
+    pf_sftp_refresh_snapshot(&snapshot,needs_full_refresh);
+    if(needs_full_refresh || sequence!=snapshot.sequence || old_connected!=snapshot.connected) {
+        needs_full_refresh=0;
         sequence=snapshot.sequence; hovered_row=-1;
         SendMessageW(controls[7],WM_SETREDRAW,FALSE,0); ListView_DeleteAllItems(controls[7]);
         if(pf_utf8_to_wide(snapshot.path,text,PF_SFTP_PATH)) wcscpy(text,L"[路径无法显示]");

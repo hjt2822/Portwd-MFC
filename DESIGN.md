@@ -21,7 +21,7 @@
 | 主机密钥 | **TOFU + known_hosts** | 可复用 OpenSSH 的 known_hosts 文件 |
 | SOCKS5 绑定 | **默认 127.0.0.1** | 防止开放代理 |
 | 界面 | **Win32 原生 GUI（纯 C）** | 与 IOCP 同进程，无额外依赖 |
-| 工程位置 | `native/`，旧工程不动 | 随时可对照旧行为 |
+| 工程位置 | 原定 `native/`，旧工程不动 | 旧工程已不再保留，残留的空 `native/` 目录已于 2026-11-11 删除 |
 | 保留功能 | 密码认证、SOCKS5、开机自启、托盘 | — |
 | 删除功能 | 重启服务器、plink、`KillParentProcess`、`stat.ini` 探测 | 危险且不再需要 |
 
@@ -245,7 +245,7 @@ GUI 自身已用 `mock_sshd_run.exe` 做回环自动验收：窗口创建、密�
 - manifest：exe 内可检出 `PerMonitorV2` 与自定义程序名；125% 缩放下窗口按 1.25 缩放（DPI=120），PerMonitorV2 生效。
 - 依赖：`objdump -p` 显示仅依赖系统 DLL（KERNEL32/USER32/GDI32/COMCTL32/SHELL32/ADVAPI32/dwmapi/comdlg32/WS2_32/CRYPT32/bcrypt/IPHLPAPI/msvcrt），无第三方运行库 DLL。
 - 清理：P4 期间新增的 DBG 临时日志已全部移除；`src` 内无测试钩子/TODO/FIXME。`log.c` 保留 `OutputDebugStringA`（日志输出端，非调试残留）。
-- 逐屏对照：主界面、规则页、日志区、设置浮层、关闭确认与托盘菜单均以 1180×760 截图与 `ui/prototype.html` 对照，布局、文案与状态一致；托盘菜单为系统原生外观。
+- 逐屏对照：主界面、规则页、日志区、设置浮层、关闭确认与托盘菜单均以 1180×760 截图与设计原型对照，布局、文案与状态一致；托盘菜单为系统原生外观。
 - 链接警告：`ld.exe: .rsrc merge failure: multiple non-default manifests`（portfwd.exe 与 ssh_test_gui.exe 各一条）。根因是 MinGW GCC 无条件链接 `default-manifest.o`，与 `res/portfwd.rc` 的自定义 manifest（ID 1）冲突；最终 exe 保留自定义 manifest 与版本资源，功能不受影响，属工具链行为且无官方链接开关可关闭。
 - 偏差清单：
   1. 规则表与日志区为自绘控件（非 ListView / RichEdit）。

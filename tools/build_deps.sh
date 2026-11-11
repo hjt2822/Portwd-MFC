@@ -111,7 +111,7 @@ cmake -S "$LIBSSH_DIR" -B "$BUILD/libssh-b" -G Ninja \
     -DZLIB_INCLUDE_DIR="$PREFIX/zlib/include" \
     -DZLIB_LIBRARY="$PREFIX/zlib/lib/libzlibstatic.a" \
     -DWITH_SERVER=ON \
-    -DWITH_SFTP=OFF \
+    -DWITH_SFTP=ON \
     -DWITH_GCRYPT=OFF \
     -DWITH_GSSAPI=OFF \
     -DWITH_EXAMPLES=OFF \

@@ -906,16 +906,18 @@ static void emit_direct(pf_ssh *s, void *token, ssh_channel ch)
 
 static void finish_direct(pf_ssh *s, direct_req *r, ssh_channel channel)
 {
-    EnterCriticalSection(&s->lock);
-    s->direct_count--;
-    if (s->direct_count == 0 && s->direct_idle != NULL)
-        SetEvent(s->direct_idle);
-    LeaveCriticalSection(&s->lock);
     if (channel != NULL)
         pf_ssh_channel_prepare(channel);
     emit_direct(s, r->token, channel);
     free(r->host);
     free(r);
+    /* Outstanding includes callback execution: cancellation callers may release
+       their tokens only after the last callback has returned. */
+    EnterCriticalSection(&s->lock);
+    s->direct_count--;
+    if (s->direct_count == 0 && s->direct_idle != NULL)
+        SetEvent(s->direct_idle);
+    LeaveCriticalSection(&s->lock);
 }
 
 /* Opens one direct-tcpip channel at a time; libssh surfaces SSH_AGAIN while
@@ -926,8 +928,8 @@ static void progress_direct(pf_ssh *s, ssh_session session)
     int rc;
 
     if (InterlockedCompareExchange(&s->direct_cancel, 0, 0) != 0) {
-        InterlockedExchange(&s->direct_cancel, 0);
         cancel_direct(s);
+        InterlockedExchange(&s->direct_cancel, 0);
         return;
     }
 
