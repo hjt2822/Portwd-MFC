@@ -1,0 +1,270 @@
+#include "config.h"
+
+#include "legacy_rc4.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <windows.h>
+
+static int failures;
+static wchar_t g_dir[MAX_PATH];
+static wchar_t g_ini[MAX_PATH];
+
+static void check(int cond, const char *what)
+{
+    if (cond) {
+        printf("ok   %s\n", what);
+    } else {
+        printf("FAIL %s\n", what);
+        failures++;
+    }
+}
+
+static void append_uint(wchar_t *dst, unsigned long v)
+{
+    wchar_t tmp[24];
+    int i = 0;
+
+    if (v == 0)
+        tmp[i++] = L'0';
+    while (v > 0) {
+        tmp[i++] = (wchar_t)(L'0' + (v % 10));
+        v /= 10;
+    }
+    while (i > 0)
+        *dst++ = tmp[--i];
+    *dst = L'\0';
+}
+
+static void make_temp_dir(void)
+{
+    wchar_t pid[24];
+
+    GetTempPathW(MAX_PATH, g_dir); /* ends with a backslash */
+    wcscat(g_dir, L"pf_config_");
+    append_uint(pid, (unsigned long)GetCurrentProcessId());
+    wcscat(g_dir, pid);
+    CreateDirectoryW(g_dir, NULL);
+
+    wcscpy(g_ini, g_dir);
+    wcscat(g_ini, L"\\cfg.ini");
+}
+
+static void remove_file(void)
+{
+    DeleteFileW(g_ini);
+}
+
+/* Writes bytes as-is (the legacy file is ANSI, like TIniFile produces). */
+static void write_legacy_ini(const char *password_hex)
+{
+    FILE *f = _wfopen(g_ini, L"wb");
+
+    if (f == NULL) {
+        printf("FAIL cannot create %ls\n", g_ini);
+        failures++;
+        return;
+    }
+    fprintf(f,
+            "[frmMain]\r\n"
+            "SSHIp=192.0.2.10\r\n"
+            "SSHPort=2222\r\n"
+            "SSHPass=%s\r\n"
+            "SSHPriKey=C:\\keys\\id_ed25519\r\n"
+            "SSHPubKey=DEADBEEF\r\n"
+            "RemotePort0=\r\n"
+            "LocalPort0=1080\r\n"
+            "RemotePort1=8080\r\n"
+            "LocalPort1=80\r\n",
+            password_hex);
+    fclose(f);
+}
+
+static char *read_whole(const wchar_t *path)
+{
+    FILE *f = _wfopen(path, L"rb");
+    long n;
+    char *buf;
+
+    if (f == NULL)
+        return NULL;
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc((size_t)n + 1);
+    if (buf != NULL && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        buf = NULL;
+    }
+    if (buf != NULL)
+        buf[n] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static char *dup_utf8(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *out = malloc(n);
+
+    if (out != NULL)
+        memcpy(out, s, n);
+    return out;
+}
+
+int main(void)
+{
+    pf_config cfg;
+    char *hex;
+    char *text;
+    int i;
+
+    make_temp_dir();
+    remove_file();
+
+    /* missing file -> defaults */
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "missing file loads as defaults");
+    check(cfg.port == 22 && strcmp(cfg.user, "root") == 0 &&
+              strcmp(cfg.socks_bind, "127.0.0.1") == 0,
+          "defaults: port 22 / root / loopback");
+    check(cfg.rule_count == 0 && cfg.loaded_from_legacy == 0,
+          "defaults: no rules, not legacy");
+    pf_config_free(&cfg);
+
+    /* legacy cfg written by the Delphi build */
+    hex = pf_legacy_rc4_encrypt("s3cret");
+    check(hex != NULL, "encrypt legacy password");
+    write_legacy_ini(hex);
+    free(hex);
+
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "legacy file loads");
+    check(cfg.loaded_from_legacy == 1, "legacy detected");
+    check(cfg.password_needs_save == 1, "legacy password marked for re-save");
+    check(cfg.password != NULL && strcmp(cfg.password, "s3cret") == 0,
+          "legacy RC4 password decrypted");
+    check(strcmp(cfg.host, "192.0.2.10") == 0 && cfg.port == 2222,
+          "legacy host/port");
+    check(wcscmp(cfg.key_path, L"C:\\keys\\id_ed25519") == 0, "legacy key path");
+    check(cfg.rule_count == 2, "legacy rule count");
+    check(cfg.rules[0].kind == PF_RULE_SOCKS && cfg.rules[0].local_port == 1080,
+          "empty RemotePort0 becomes SOCKS on 1080");
+    check(cfg.rules[1].kind == PF_RULE_FORWARD &&
+              cfg.rules[1].remote_port == 8080 &&
+              cfg.rules[1].local_port == 80,
+          "forward rule 8080 -> 80");
+
+    /* save migrates to v2 */
+    check(pf_config_save(&cfg, g_ini) == 0, "save v2");
+
+    text = read_whole(g_ini);
+    check(text != NULL, "saved file readable");
+    if (text != NULL) {
+        check(strstr(text, "ConfigVersion=2") != NULL, "v2 marker written");
+        check(strstr(text, "SSHPassEnc=") != NULL, "DPAPI blob written");
+        check(strstr(text, "\r\nSSHPass=") == NULL, "RC4 field removed");
+        check(strstr(text, "SSHPubKey") == NULL, "obfuscated pubkey dropped");
+        free(text);
+    }
+    pf_config_free(&cfg);
+
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "v2 file reloads");
+    check(cfg.loaded_from_legacy == 0, "v2 not legacy");
+    check(cfg.password != NULL && strcmp(cfg.password, "s3cret") == 0,
+          "v2 password roundtrip");
+    check(cfg.rule_count == 2 && cfg.rules[1].remote_port == 8080,
+          "v2 rules roundtrip");
+    pf_config_free(&cfg);
+
+    /* unicode password and key path survive a save/load cycle */
+    pf_config_init(&cfg);
+    cfg.password = dup_utf8("\xE5\xAF\x86\xE7\xA0\x81" "42");
+    wcscpy(cfg.key_path, L"C:\\\x5BC6\x94A5\\id_ed25519");
+    wcscpy(cfg.terminal_font, L"Cascadia Mono");
+    cfg.terminal_font_px = 16;
+    cfg.terminal_highlight = 0;
+    cfg.terminal_scheme = 1;
+    cfg.start_minimized = 1;
+    check(pf_config_save(&cfg, g_ini) == 0, "save unicode");
+    pf_config_free(&cfg);
+
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "load unicode");
+    check(cfg.password != NULL &&
+              strcmp(cfg.password, "\xE5\xAF\x86\xE7\xA0\x81" "42") == 0,
+          "unicode password roundtrip");
+    check(wcscmp(cfg.key_path, L"C:\\\x5BC6\x94A5\\id_ed25519") == 0,
+          "unicode key path roundtrip");
+    check(cfg.start_minimized == 1, "start_minimized roundtrip");
+    check(wcscmp(cfg.terminal_font, L"Cascadia Mono") == 0 &&
+              cfg.terminal_font_px == 16,
+          "terminal font settings roundtrip");
+    check(cfg.terminal_highlight == 0 && cfg.terminal_scheme == 1,
+          "terminal highlight and scheme roundtrip");
+    pf_config_free(&cfg);
+
+    /* rule editing */
+    pf_config_init(&cfg);
+    check(pf_config_add_rule(&cfg, PF_RULE_FORWARD, 9000, 90) == 0,
+          "add forward rule");
+    check(pf_config_add_rule(&cfg, PF_RULE_FORWARD, 0, 90) != 0,
+          "forward rule needs remote port");
+    check(pf_config_add_rule(&cfg, PF_RULE_SOCKS, 1234, 0) != 0,
+          "socks rule needs local port");
+    check(cfg.rule_count == 1, "rejected rules not added");
+    check(pf_config_remove_rule(&cfg, 0) == 0 && cfg.rule_count == 0,
+          "remove rule");
+    check(pf_config_remove_rule(&cfg, 0) != 0, "remove out of range rejected");
+    pf_config_free(&cfg);
+
+    /* a DPAPI blob from another machine/user must not become a password */
+    {
+        FILE *f = _wfopen(g_ini, L"wb");
+        if (f != NULL) {
+            fputs("[frmMain]\r\nConfigVersion=2\r\n"
+                  "SSHPassEnc=Zm9vYmFy\r\n"
+                  "SSHIp=192.0.2.11\r\nSSHPort=22\r\n",
+                  f);
+            fclose(f);
+        }
+        pf_config_init(&cfg);
+        check(pf_config_load(&cfg, g_ini) == 0, "bad blob file loads");
+        check(cfg.password == NULL && cfg.password_lost == 1,
+              "unreadable blob reported, no password");
+        check(strcmp(cfg.host, "192.0.2.11") == 0,
+              "other settings still load");
+        pf_config_free(&cfg);
+    }
+
+    /* every rule the table can hold survives a roundtrip */
+    remove_file();
+    pf_config_init(&cfg);
+    for (i = 0; i < PF_CONFIG_MAX_RULES; i++)
+        pf_config_add_rule(&cfg, PF_RULE_FORWARD,
+                           (unsigned short)(10000 + i),
+                           (unsigned short)(20000 + i));
+    check(pf_config_save(&cfg, g_ini) == 0, "save full rule table");
+    pf_config_free(&cfg);
+
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "load full rule table");
+    check(cfg.rule_count == PF_CONFIG_MAX_RULES, "all rules survive");
+    check(cfg.rules[PF_CONFIG_MAX_RULES - 1].remote_port ==
+              10000 + PF_CONFIG_MAX_RULES - 1,
+          "last rule intact");
+    pf_config_free(&cfg);
+
+    DeleteFileW(g_ini);
+    RemoveDirectoryW(g_dir);
+
+    if (failures) {
+        printf("\n%d failure(s)\n", failures);
+        return 1;
+    }
+    printf("\nall config tests passed\n");
+    return 0;
+}

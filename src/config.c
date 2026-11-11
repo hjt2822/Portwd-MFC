@@ -1,0 +1,719 @@
+#include "config.h"
+
+#include "legacy_rc4.h"
+#include "pf_dpapi.h"
+#include "util.h"
+
+#include <windows.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PF_INI_MAX_BYTES (1024 * 1024)
+
+/* ------------------------------------------------------------------ */
+/* small string helpers                                               */
+/* ------------------------------------------------------------------ */
+
+static int ascii_lower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
+}
+
+static int ci_eq(const char *a, size_t a_len, const char *b)
+{
+    size_t i, b_len = strlen(b);
+
+    if (a_len != b_len)
+        return 0;
+    for (i = 0; i < a_len; i++) {
+        if (ascii_lower((unsigned char)a[i]) != ascii_lower((unsigned char)b[i]))
+            return 0;
+    }
+    return 1;
+}
+
+static char *dup_range(const char *s, size_t n)
+{
+    char *out = malloc(n + 1);
+
+    if (out == NULL)
+        return NULL;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+static char *trimmed(const char *s, size_t n)
+{
+    const char *b = s, *e = s + n;
+
+    while (b < e && (*b == ' ' || *b == '\t'))
+        b++;
+    while (e > b && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r'))
+        e--;
+    return dup_range(b, (size_t)(e - b));
+}
+
+/* ------------------------------------------------------------------ */
+/* minimal INI reader over an in-memory UTF-8 document                */
+/* ------------------------------------------------------------------ */
+
+static char *ini_get(const char *text, const char *section, const char *key)
+{
+    const char *p = text;
+    int in_section = 0;
+
+    while (*p != '\0') {
+        const char *eol = strchr(p, '\n');
+        const char *end = (eol != NULL) ? eol : p + strlen(p);
+        const char *s = p;
+        const char *e = end;
+
+        while (e > s && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+            e--;
+
+        if (s < e && (*s == ';' || *s == '#')) {
+            /* comment */
+        } else if (s < e && *s == '[') {
+            const char *close = memchr(s, ']', (size_t)(e - s));
+            if (close != NULL) {
+                const char *nb = s + 1;
+                const char *ne = close;
+                while (nb < ne && (*nb == ' ' || *nb == '\t'))
+                    nb++;
+                while (ne > nb && (ne[-1] == ' ' || ne[-1] == '\t'))
+                    ne--;
+                in_section = ci_eq(nb, (size_t)(ne - nb), section);
+            }
+        } else if (in_section) {
+            const char *eq = memchr(s, '=', (size_t)(e - s));
+            if (eq != NULL) {
+                const char *kend = eq;
+                while (kend > s && (kend[-1] == ' ' || kend[-1] == '\t'))
+                    kend--;
+                if (ci_eq(s, (size_t)(kend - s), key))
+                    return trimmed(eq + 1, (size_t)(e - (eq + 1)));
+            }
+        }
+
+        if (eol == NULL)
+            break;
+        p = eol + 1;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* file I/O and encoding                                              */
+/* ------------------------------------------------------------------ */
+
+/* Returns 0 on success, 1 if the file does not exist, -1 on error. */
+static int read_whole_file(const wchar_t *path, unsigned char **out,
+                           size_t *out_len)
+{
+    HANDLE h;
+    LARGE_INTEGER size;
+    DWORD got = 0;
+    unsigned char *buf;
+
+    *out = NULL;
+    *out_len = 0;
+
+    h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            return 1;
+        return -1;
+    }
+
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 ||
+        size.QuadPart > PF_INI_MAX_BYTES) {
+        CloseHandle(h);
+        return -1;
+    }
+
+    buf = malloc((size_t)size.QuadPart + 1);
+    if (buf == NULL) {
+        CloseHandle(h);
+        return -1;
+    }
+
+    if (size.QuadPart > 0 &&
+        (!ReadFile(h, buf, (DWORD)size.QuadPart, &got, NULL) ||
+         got != (DWORD)size.QuadPart)) {
+        free(buf);
+        CloseHandle(h);
+        return -1;
+    }
+    CloseHandle(h);
+
+    buf[got] = '\0';
+    *out = buf;
+    *out_len = got;
+    return 0;
+}
+
+/* UTF-16 (either endianness) -> UTF-8. */
+static char *utf16_to_utf8(const unsigned char *raw, size_t len, int big_endian)
+{
+    size_t chars, i;
+    wchar_t *wide;
+    char *out;
+    int n;
+
+    if ((len & 1u) != 0)
+        return NULL;
+    chars = len / 2;
+    wide = malloc((chars + 1) * sizeof(wchar_t));
+    if (wide == NULL)
+        return NULL;
+
+    for (i = 0; i < chars; i++) {
+        unsigned int lo = raw[i * 2];
+        unsigned int hi = raw[i * 2 + 1];
+        wide[i] = (wchar_t)(big_endian ? (lo << 8) | hi : (hi << 8) | lo);
+    }
+    wide[chars] = L'\0';
+
+    n = WideCharToMultiByte(CP_UTF8, 0, wide, (int)chars + 1, NULL, 0, NULL,
+                            NULL);
+    if (n <= 0) {
+        free(wide);
+        return NULL;
+    }
+    out = malloc((size_t)n);
+    if (out != NULL &&
+        WideCharToMultiByte(CP_UTF8, 0, wide, (int)chars + 1, out, n, NULL,
+                            NULL) != n) {
+        free(out);
+        out = NULL;
+    }
+    free(wide);
+    return out;
+}
+
+/* ANSI (system code page) -> UTF-8. */
+static char *acp_to_utf8(const unsigned char *raw, size_t len)
+{
+    wchar_t *wide;
+    char *out;
+    int wlen, n;
+
+    wlen = MultiByteToWideChar(CP_ACP, 0, (const char *)raw, (int)len, NULL, 0);
+    if (wlen <= 0)
+        return NULL;
+    wide = malloc(((size_t)wlen + 1) * sizeof(wchar_t));
+    if (wide == NULL)
+        return NULL;
+    if (MultiByteToWideChar(CP_ACP, 0, (const char *)raw, (int)len, wide,
+                            wlen) != wlen) {
+        free(wide);
+        return NULL;
+    }
+    wide[wlen] = L'\0';
+
+    n = WideCharToMultiByte(CP_UTF8, 0, wide, wlen + 1, NULL, 0, NULL, NULL);
+    if (n <= 0) {
+        free(wide);
+        return NULL;
+    }
+    out = malloc((size_t)n);
+    if (out != NULL &&
+        WideCharToMultiByte(CP_UTF8, 0, wide, wlen + 1, out, n, NULL, NULL) !=
+            n) {
+        free(out);
+        out = NULL;
+    }
+    free(wide);
+    return out;
+}
+
+static char *decode_ini(const unsigned char *raw, size_t len)
+{
+    if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        return dup_range((const char *)raw + 3, len - 3);
+    if (len >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
+        return utf16_to_utf8(raw + 2, len - 2, 0);
+    if (len >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
+        return utf16_to_utf8(raw + 2, len - 2, 1);
+    return acp_to_utf8(raw, len);
+}
+
+/* ------------------------------------------------------------------ */
+/* field helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static void set_string(char *dst, size_t dst_cb, const char *value)
+{
+    size_t n;
+
+    if (dst == NULL || dst_cb == 0)
+        return;
+    if (value == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    n = strlen(value);
+    if (n >= dst_cb)
+        n = dst_cb - 1;
+    memcpy(dst, value, n);
+    dst[n] = '\0';
+}
+
+static unsigned short parse_port(const char *s)
+{
+    char *end = NULL;
+    long v;
+
+    if (s == NULL || *s == '\0')
+        return 0;
+    v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v <= 0 || v > 65535)
+        return 0;
+    return (unsigned short)v;
+}
+
+static int parse_bool(const char *s)
+{
+    return (s != NULL && *s == '1') ? 1 : 0;
+}
+
+static void set_password(pf_config *cfg, char *utf8_owned)
+{
+    if (cfg->password != NULL) {
+        pf_secure_zero(cfg->password, strlen(cfg->password));
+        free(cfg->password);
+        cfg->password = NULL;
+    }
+    if (utf8_owned != NULL && *utf8_owned == '\0') {
+        free(utf8_owned);
+        return;
+    }
+    cfg->password = utf8_owned;
+}
+
+static void load_legacy_password(pf_config *cfg, const char *hex)
+{
+    char *plain;
+    char *utf8;
+
+    if (hex == NULL || *hex == '\0')
+        return;
+
+    plain = pf_legacy_rc4_decrypt(hex);
+    if (plain == NULL)
+        return;
+
+    utf8 = pf_acp_to_utf8_dup(plain);
+    pf_secure_zero(plain, strlen(plain));
+    free(plain);
+    if (utf8 != NULL)
+        set_password(cfg, utf8);
+}
+
+static void load_v2_password(pf_config *cfg, const char *b64)
+{
+    unsigned char *plain = NULL;
+    size_t len = 0;
+    char *utf8;
+
+    if (b64 == NULL || *b64 == '\0')
+        return;
+    if (pf_dpapi_unprotect(b64, &plain, &len) != 0) {
+        cfg->password_lost = 1;
+        return;
+    }
+
+    utf8 = dup_range((const char *)plain, len);
+    pf_secure_zero(plain, len);
+    free(plain);
+    if (utf8 != NULL)
+        set_password(cfg, utf8);
+}
+
+/* ------------------------------------------------------------------ */
+/* public API                                                         */
+/* ------------------------------------------------------------------ */
+
+void pf_config_init(pf_config *cfg)
+{
+    if (cfg == NULL)
+        return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->port = 22;
+    cfg->auto_reconnect = 1;
+    cfg->theme = 2;
+    wcscpy(cfg->terminal_font, L"Consolas");
+    cfg->terminal_font_px = 12;
+    cfg->terminal_highlight = 1;
+    cfg->auth_mode = PF_AUTH_KEY;
+    set_string(cfg->user, sizeof(cfg->user), "root");
+    set_string(cfg->socks_bind, sizeof(cfg->socks_bind), "127.0.0.1");
+}
+
+int pf_config_default_path(wchar_t *dst, size_t dst_cch)
+{
+    wchar_t dir[MAX_PATH];
+
+    if (pf_exe_dir(dir, MAX_PATH) != 0)
+        return -1;
+    return pf_path_join(dst, dst_cch, dir, L"cfg.ini");
+}
+
+int pf_config_add_rule(pf_config *cfg, pf_rule_kind kind,
+                       unsigned short remote_port, unsigned short local_port)
+{
+    pf_rule *r;
+
+    if (cfg == NULL || cfg->rule_count >= PF_CONFIG_MAX_RULES)
+        return -1;
+    if (local_port == 0)
+        return -1;
+    if (kind == PF_RULE_FORWARD && remote_port == 0)
+        return -1;
+
+    r = &cfg->rules[cfg->rule_count++];
+    r->kind = kind;
+    r->remote_port = (kind == PF_RULE_FORWARD) ? remote_port : 0;
+    r->local_port = local_port;
+    return 0;
+}
+
+int pf_config_remove_rule(pf_config *cfg, int index)
+{
+    if (cfg == NULL || index < 0 || index >= cfg->rule_count)
+        return -1;
+    if (index + 1 < cfg->rule_count) {
+        memmove(&cfg->rules[index], &cfg->rules[index + 1],
+                (size_t)(cfg->rule_count - index - 1) * sizeof(pf_rule));
+    }
+    cfg->rule_count--;
+    return 0;
+}
+
+int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
+{
+    unsigned char *raw = NULL;
+    size_t raw_len = 0;
+    char *text = NULL;
+    char *v;
+    int rc, i, version;
+    int auth_explicit = 0;
+
+    if (cfg == NULL || ini_path == NULL)
+        return -1;
+
+    pf_config_free(cfg);
+    pf_config_init(cfg);
+
+    rc = read_whole_file(ini_path, &raw, &raw_len);
+    if (rc == 1)
+        return 0; /* fresh install: defaults */
+    if (rc != 0)
+        return -1;
+
+    text = decode_ini(raw, raw_len);
+    free(raw);
+    if (text == NULL)
+        return -1;
+
+    v = ini_get(text, PF_CONFIG_SECTION, "ConfigVersion");
+    version = (v != NULL) ? atoi(v) : 0;
+    free(v);
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SSHIp");
+    if (v != NULL) {
+        set_string(cfg->host, sizeof(cfg->host), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SSHPort");
+    if (v != NULL) {
+        unsigned short port = parse_port(v);
+        if (port != 0)
+            cfg->port = port;
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SSHUser");
+    if (v != NULL) {
+        if (*v != '\0')
+            set_string(cfg->user, sizeof(cfg->user), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SSHPriKey");
+    if (v != NULL) {
+        if (pf_utf8_to_wide(v, cfg->key_path, 1024) != 0)
+            cfg->key_path[0] = L'\0';
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksBind");
+    if (v != NULL) {
+        if (*v != '\0')
+            set_string(cfg->socks_bind, sizeof(cfg->socks_bind), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "StartMinimized");
+    if (v != NULL) {
+        cfg->start_minimized = parse_bool(v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "AutoStart");
+    if (v != NULL) {
+        cfg->autostart = parse_bool(v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "AutoReconnect");
+    if (v != NULL) {
+        if (*v != '\0')
+            cfg->auto_reconnect = parse_bool(v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "Theme");
+    if (v != NULL) {
+        if (*v != '\0') {
+            cfg->theme = atoi(v);
+            if (cfg->theme < 0)
+                cfg->theme = 0;
+            if (cfg->theme > 2)
+                cfg->theme = 2;
+        }
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "TerminalFont");
+    if (v != NULL) {
+        wchar_t font[LF_FACESIZE];
+        if (pf_utf8_to_wide(v, font, LF_FACESIZE) == 0 && font[0] != L'\0')
+            wcsncpy(cfg->terminal_font, font, LF_FACESIZE - 1);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "TerminalFontPx");
+    if (v != NULL) {
+        int px = atoi(v);
+        if (px >= 12 && px <= 48)
+            cfg->terminal_font_px = px;
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "TerminalHighlight");
+    if (v != NULL) {
+        cfg->terminal_highlight = parse_bool(v);
+        free(v);
+    }
+    v = ini_get(text, PF_CONFIG_SECTION, "TerminalScheme");
+    if (v != NULL) {
+        if (strcmp(v, "0") == 0 || strcmp(v, "1") == 0)
+            cfg->terminal_scheme = atoi(v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "AuthMode");
+    if (v != NULL) {
+        if (*v != '\0') {
+            cfg->auth_mode = (ascii_lower((unsigned char)v[0]) == 'p')
+                                 ? PF_AUTH_PASSWORD
+                                 : PF_AUTH_KEY;
+            auth_explicit = 1;
+        }
+        free(v);
+    }
+
+    if (version >= PF_CONFIG_VERSION) {
+        v = ini_get(text, PF_CONFIG_SECTION, "SSHPassEnc");
+        if (v != NULL) {
+            load_v2_password(cfg, v);
+            free(v);
+        }
+    } else {
+        cfg->loaded_from_legacy = 1;
+        v = ini_get(text, PF_CONFIG_SECTION, "SSHPass");
+        if (v != NULL) {
+            load_legacy_password(cfg, v);
+            if (cfg->password != NULL)
+                cfg->password_needs_save = 1;
+            free(v);
+        }
+    }
+
+    /* Files written before AuthMode existed chose password auth whenever a
+       password was present. */
+    if (!auth_explicit && cfg->password != NULL)
+        cfg->auth_mode = PF_AUTH_PASSWORD;
+
+    for (i = 0; i < PF_CONFIG_MAX_RULES; i++) {
+        char key[32];
+        char *rv, *lv;
+        unsigned short remote, local;
+
+        snprintf(key, sizeof(key), "RemotePort%d", i);
+        rv = ini_get(text, PF_CONFIG_SECTION, key);
+        snprintf(key, sizeof(key), "LocalPort%d", i);
+        lv = ini_get(text, PF_CONFIG_SECTION, key);
+
+        if (rv == NULL || lv == NULL) {
+            free(rv);
+            free(lv);
+            break;
+        }
+
+        remote = parse_port(rv);
+        local = parse_port(lv);
+        if (*rv == '\0')
+            pf_config_add_rule(cfg, PF_RULE_SOCKS, 0, local);
+        else
+            pf_config_add_rule(cfg, PF_RULE_FORWARD, remote, local);
+
+        free(rv);
+        free(lv);
+    }
+
+    free(text);
+    return 0;
+}
+
+static int write_line(FILE *f, const char *fmt, ...)
+{
+    va_list ap;
+    int rc;
+
+    va_start(ap, fmt);
+    rc = vfprintf(f, fmt, ap);
+    va_end(ap);
+    return (rc >= 0) ? 0 : -1;
+}
+
+int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
+{
+    wchar_t tmp_path[1024 + 8];
+    FILE *f = NULL;
+    char *b64 = NULL;
+    char *key_utf8 = NULL;
+    int i, rc = -1;
+
+    if (cfg == NULL || ini_path == NULL)
+        return -1;
+    if (wcslen(ini_path) + 8 >= sizeof(tmp_path) / sizeof(tmp_path[0]))
+        return -1;
+    wcscpy(tmp_path, ini_path);
+    wcscat(tmp_path, L".tmp");
+
+    if (cfg->password != NULL && *cfg->password != '\0') {
+        if (pf_dpapi_protect(cfg->password, strlen(cfg->password), &b64) != 0)
+            return -1;
+    }
+
+    key_utf8 = pf_wide_to_utf8_dup(cfg->key_path);
+    if (key_utf8 == NULL)
+        key_utf8 = pf_utf8_dup("");
+
+    f = _wfopen(tmp_path, L"wb");
+    if (f == NULL)
+        goto out;
+
+    /* Mark the file as UTF-8: the password blob is ASCII but the key path
+       may contain non-ASCII characters. */
+    if (fwrite("\xEF\xBB\xBF", 1, 3, f) != 3)
+        goto out;
+
+    if (write_line(f, "[%s]\r\n", PF_CONFIG_SECTION) != 0 ||
+        write_line(f, "ConfigVersion=%d\r\n", PF_CONFIG_VERSION) != 0 ||
+        write_line(f, "SSHIp=%s\r\n", cfg->host) != 0 ||
+        write_line(f, "SSHPort=%u\r\n", (unsigned)cfg->port) != 0 ||
+        write_line(f, "SSHUser=%s\r\n", cfg->user) != 0)
+        goto out;
+
+    if (b64 != NULL && write_line(f, "SSHPassEnc=%s\r\n", b64) != 0)
+        goto out;
+
+    if (write_line(f, "SSHPriKey=%s\r\n", key_utf8) != 0 ||
+        write_line(f, "AuthMode=%s\r\n",
+                   cfg->auth_mode == PF_AUTH_PASSWORD ? "password" : "key") !=
+            0 ||
+        write_line(f, "SocksBind=%s\r\n", cfg->socks_bind) != 0 ||
+        write_line(f, "StartMinimized=%d\r\n", cfg->start_minimized ? 1 : 0) !=
+            0 ||
+        write_line(f, "AutoStart=%d\r\n", cfg->autostart ? 1 : 0) != 0 ||
+        write_line(f, "AutoReconnect=%d\r\n",
+                   cfg->auto_reconnect ? 1 : 0) != 0 ||
+        write_line(f, "Theme=%d\r\n", cfg->theme) != 0)
+        goto out;
+
+    {
+        char *terminal_font = pf_wide_to_utf8_dup(cfg->terminal_font);
+        if (terminal_font == NULL)
+            terminal_font = pf_utf8_dup("Consolas");
+        if (terminal_font == NULL ||
+            write_line(f, "TerminalFont=%s\r\n", terminal_font) != 0 ||
+            write_line(f, "TerminalFontPx=%d\r\n", cfg->terminal_font_px) != 0 ||
+            write_line(f, "TerminalHighlight=%d\r\n", cfg->terminal_highlight) != 0 ||
+            write_line(f, "TerminalScheme=%d\r\n", cfg->terminal_scheme) != 0) {
+            free(terminal_font);
+            goto out;
+        }
+        free(terminal_font);
+    }
+
+    for (i = 0; i < cfg->rule_count; i++) {
+        const pf_rule *r = &cfg->rules[i];
+        if (r->kind == PF_RULE_SOCKS) {
+            if (write_line(f, "RemotePort%d=\r\n", i) != 0 ||
+                write_line(f, "LocalPort%d=%u\r\n", i,
+                           (unsigned)r->local_port) != 0)
+                goto out;
+        } else {
+            if (write_line(f, "RemotePort%d=%u\r\n", i,
+                           (unsigned)r->remote_port) != 0 ||
+                write_line(f, "LocalPort%d=%u\r\n", i,
+                           (unsigned)r->local_port) != 0)
+                goto out;
+        }
+    }
+
+    if (fflush(f) != 0 || fclose(f) != 0) {
+        f = NULL;
+        goto out;
+    }
+    f = NULL;
+
+    if (!MoveFileExW(tmp_path, ini_path,
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        goto out;
+
+    rc = 0;
+
+out:
+    if (f != NULL)
+        fclose(f);
+    if (rc != 0)
+        DeleteFileW(tmp_path);
+    if (b64 != NULL) {
+        pf_secure_zero(b64, strlen(b64));
+        free(b64);
+    }
+    free(key_utf8);
+    return rc;
+}
+
+void pf_config_free(pf_config *cfg)
+{
+    if (cfg == NULL)
+        return;
+    if (cfg->password != NULL) {
+        pf_secure_zero(cfg->password, strlen(cfg->password));
+        free(cfg->password);
+        cfg->password = NULL;
+    }
+    pf_secure_zero(cfg, sizeof(*cfg));
+}

@@ -1,0 +1,181 @@
+#ifndef PF_APP_H
+#define PF_APP_H
+
+#include "config.h"
+
+#include <windows.h>
+
+/*
+ * Application shell (P0) and control thread (P3).
+ *
+ * Owns the process-wide log sink and posts every line to the main window so
+ * the UI can display it. The message handler owns the heap string:
+ *
+ *   PF_WM_APP_LOG     wParam = pf_log_level, lParam = wchar_t * (freed by UI)
+ *   PF_WM_APP_TERM    wParam = pf_term_kind; raw bytes use pf_term_packet *
+ *   PF_WM_APP_RESTORE posted by a second instance to raise the first window
+ *
+ * Threading: the GUI thread only calls pf_app_*; this module owns the
+ * pf_config and the pf_forward_manager on its control thread. Snapshots are
+ * copied under a lock so the UI never touches a manager pointer.
+ */
+
+#define PF_WM_APP_LOG     (WM_APP + 1)
+#define PF_WM_APP_RESTORE (WM_APP + 2)
+#define PF_WM_APP_TERM    (WM_APP + 3)
+
+#define PF_WM_APP_TERM_RAW (WM_APP + 4)
+
+typedef struct {
+    size_t length;
+    unsigned generation;
+    char bytes[];
+} pf_term_packet;
+
+/* Kind carried in legacy PF_WM_APP_TERM status/exec messages. */
+typedef enum {
+    PF_TERM_OUT = 0, /* remote stdout */
+    PF_TERM_CMD,     /* the submitted command, echoed */
+    PF_TERM_STATUS,  /* local notices such as the exit code */
+    PF_TERM_APPEND   /* continuation of the current remote output line */
+} pf_term_kind;
+
+typedef enum {
+    PF_APP_OFFLINE = 0,
+    PF_APP_CONNECTING,
+    PF_APP_ONLINE,
+    PF_APP_RETRYING,
+    PF_APP_FATAL,
+    PF_APP_STOPPING
+} pf_app_state;
+
+/* One row of the rule table. Rule order matches the full runtime index that
+   pf_forward_get_rule() expects. */
+typedef struct {
+    pf_rule rule;
+    int enabled; /* runtime switch; not persisted */
+    unsigned bound_port;
+    unsigned active;
+    unsigned total;
+    unsigned long long to_remote;
+    unsigned long long to_local;
+} pf_app_rule;
+
+/* Read-only copy for the GUI; no password and no manager pointer. */
+typedef struct {
+    pf_app_state terminal_state;
+    int terminal_ready;
+    unsigned terminal_generation;
+    char terminal_detail[512];
+    pf_app_state state;
+    int ssh_state; /* pf_ssh_state */
+    char detail[512];
+    char hostkey_fp[128];
+    char auth[40];
+    char kex[64];
+    char cipher[64];
+    char mac[64];
+    unsigned long long connected_ms;
+
+    int rule_total;
+    int rule_enabled;
+    int rule_bound;
+    unsigned active;
+    unsigned long long to_remote;
+    unsigned long long to_local;
+    pf_app_rule rules[PF_CONFIG_MAX_RULES];
+    unsigned rules_seq;   /* bumped after every rule command */
+    int socks_bind_nonloopback;
+
+    char host[256];
+    unsigned short port;
+    char user[128];
+    wchar_t key_path[1024];
+    pf_auth_mode auth_mode;
+    int start_minimized;
+    int autostart;
+    int auto_reconnect;
+    int theme;
+    wchar_t terminal_font[LF_FACESIZE];
+    int terminal_font_px;
+    int terminal_highlight;
+    int terminal_scheme;
+    int legacy_migrated; /* the legacy cfg.ini was converted this session */
+    int password_lost;   /* SSHPassEnc exists but DPAPI refused it */
+} pf_app_snapshot;
+
+/* Editable connection settings; password is UTF-8 and optional. */
+typedef struct {
+    char host[256];
+    unsigned short port;
+    char user[128];
+    const char *password;
+    wchar_t key_path[1024];
+    pf_auth_mode auth_mode;
+    int start_minimized;
+    int autostart;
+    int auto_reconnect;
+    int theme;
+    wchar_t terminal_font[LF_FACESIZE];
+    int terminal_font_px;
+    int terminal_highlight;
+    int terminal_scheme;
+} pf_app_credentials;
+
+/* Opens the log file, loads cfg.ini, starts the control thread. */
+int pf_app_init(HWND window);
+
+/* Saves cfg.ini, stops the session and joins the control thread. Call before
+   destroying `window`. */
+void pf_app_shutdown(void);
+
+/* Copies the latest snapshot. Safe from the GUI thread. */
+void pf_app_get_snapshot(pf_app_snapshot *out);
+
+/* Copies the stored password into dst (UTF-8 -> UTF-16). Returns 0 when a
+   password exists, 1 when empty, -1 on conversion failure. */
+int pf_app_get_password(wchar_t *dst, size_t dst_cch);
+
+/* Queues a connection. Returns 0 when queued, -1 when a session already
+   exists or the queue is full. */
+int pf_app_connect(const pf_app_credentials *creds);
+
+/* Queues teardown of the current session (safe when offline). */
+void pf_app_disconnect(void);
+
+/* Persists editable settings without touching the running session. */
+int pf_app_save_config(const pf_app_credentials *creds);
+
+/*
+ * Rule editing. Offline changes only update cfg.ini; while a session exists
+ * they are applied through pf_forward_apply_rules() and rolled back when the
+ * runtime rejects them. All return 0 when the command was queued.
+ */
+int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
+                    unsigned short local_port);
+int pf_app_remove_rule(int index);
+/* Re-inserts a deleted row (undo), restoring its runtime switch. */
+int pf_app_restore_rule(int index, const pf_rule *rule, int enabled);
+/* Runtime-only switches; rejected while no session exists. */
+int pf_app_set_rule_enabled(int index, int enabled);
+int pf_app_set_all_rules(int enabled);
+
+/* Runs one command on the live session; the command and its stdout are posted
+   to the UI terminal over PF_WM_APP_TERM. Returns 0 when queued, -1 when the
+   command is empty or the queue is full. */
+int pf_app_exec(const char *command);
+int pf_app_sftp_connect(const pf_app_credentials *creds);
+int pf_app_sftp_disconnect(void);
+int pf_app_terminal_connect(const pf_app_credentials *creds);
+int pf_app_terminal_disconnect(void);
+int pf_app_shell_start(void);
+#ifdef PF_APP_TEST
+int pf_app_init_test(HWND window, const wchar_t *known_hosts);
+#endif
+/* Bounded atomic queue submission; below the SSH layer's 4096-byte buffer. */
+#define PF_APP_SHELL_INPUT_MAX 2048u
+int pf_app_shell_write(const char *input, size_t length);
+int pf_app_shell_resize(unsigned cols, unsigned rows);
+int pf_app_shell_interrupt(void);
+
+#endif /* PF_APP_H */

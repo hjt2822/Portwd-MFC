@@ -1,0 +1,1197 @@
+/* Must precede winsock2.h: the SOCKS listener and every handshaking client
+   share one select() set. */
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 128
+#endif
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <process.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "forward.h"
+#include "iocp.h"
+#include "log.h"
+#include "relay.h"
+
+#define PF_FORWARD_CONNECTIONS 128
+#define PF_SOCKS_CONNECTIONS 48
+#define PF_SOCKS_HANDSHAKE_MS 10000
+
+/* SOCKS5 client handshake states. Every step reads exactly the bytes it still
+   needs, so the parser never consumes payload that follows CONNECT. */
+enum {
+    SOCKS_GREET_HEADER = 0,
+    SOCKS_GREET_METHODS,
+    SOCKS_REQ_HEADER,
+    SOCKS_REQ_DOMAIN_LEN,
+    SOCKS_REQ_ADDR,
+    SOCKS_WAIT /* queued on the SSH thread; never read again here */
+};
+
+typedef struct socks_conn {
+    struct socks_conn *next;
+    SOCKET socket;
+    char host[256];
+    unsigned short port;
+    unsigned char buf[271]; /* max: 1 + 255 methods, or domain + port */
+    size_t have;
+    size_t want;
+    DWORD deadline;
+    int state;
+    int pending; /* handed to the SSH thread; list membership only */
+    unsigned char atyp;
+    /* Written once by the SSH thread, read here: 1 = socket no longer ours
+       (attached to IOCP or already closed), -1 = failed, socket still ours. */
+    volatile LONG result;
+} socks_conn;
+
+typedef struct channel_relay {
+    struct channel_relay *next;
+    ssh_channel channel;
+    pf_relay *relay;
+    int slot; /* full rule index, -1 when the row no longer exists */
+    LONG revoke;
+    LONG epoch;
+    int sent_eof;
+    int read_eof;
+    int aborting;
+    int paused;
+    ULONGLONG closing_since;
+} channel_relay;
+
+/* One UI row. Counters are updated from the woken IOCP threads, the SSH
+   thread and the control thread, hence the interlocked access. */
+typedef struct {
+    pf_rule rule;
+    int enabled;
+    volatile LONG bound;
+    volatile LONG active;
+    volatile LONG total;
+    volatile LONG revoke;      /* bumped when the row is removed or redefined */
+    volatile LONG stats_epoch; /* bumped when the counters restart */
+    volatile LONG64 to_remote;
+    volatile LONG64 to_local;
+    volatile LONG64 last_activity;
+} forward_slot;
+
+#define PF_NO_SLOT ((unsigned)-1)
+
+struct pf_forward_manager {
+    pf_ssh *ssh;
+    pf_iocp *iocp;
+    HANDLE wake;
+    HANDLE initialized;
+    forward_slot slots[PF_CONFIG_MAX_RULES];
+    unsigned count; /* full indexes, SOCKS included */
+    unsigned forward_count;
+    unsigned forward_index[PF_CONFIG_MAX_RULES]; /* SSH table index -> slot */
+    volatile LONG socks_slot; /* slot index, -1 when absent */
+    char remote_bind[64];
+    char socks_bind[64];
+    volatile LONG socks_port;
+    volatile LONG socks_retiring; /* refuse new direct opens while rebuilding */
+    volatile LONG active;         /* all relay channels, forward + SOCKS */
+    CRITICAL_SECTION rules_lock;
+    channel_relay *channels; /* created on the SSH thread; drained by stop */
+
+    /* SOCKS5 listener and handshaking clients. The list is owned by the SOCKS
+       thread; the SSH thread only writes each entry's `result`. */
+    SOCKET socks_listener;
+    HANDLE socks_thread;
+    HANDLE socks_stop;
+    socks_conn *socks_conns;
+    unsigned socks_count;
+};
+
+static void slot_attach(pf_forward_manager *m, channel_relay *c, int slot)
+{
+    c->slot = slot;
+    if (slot >= 0) {
+        c->revoke = InterlockedCompareExchange(&m->slots[slot].revoke, 0, 0);
+        c->epoch = InterlockedCompareExchange(&m->slots[slot].stats_epoch, 0, 0);
+        InterlockedIncrement(&m->slots[slot].active);
+        InterlockedIncrement(&m->slots[slot].total);
+    }
+}
+
+static void slot_add_stats(pf_forward_manager *m, channel_relay *c,
+                           int to_remote, size_t bytes)
+{
+    forward_slot *slot;
+
+    if (bytes == 0 || c->slot < 0)
+        return;
+    slot = &m->slots[c->slot];
+    if (c->epoch != InterlockedCompareExchange(&slot->stats_epoch, 0, 0))
+        return;
+    if (to_remote)
+        InterlockedExchangeAdd64(&slot->to_remote, (LONG64)bytes);
+    else
+        InterlockedExchangeAdd64(&slot->to_local, (LONG64)bytes);
+    InterlockedExchange64(&slot->last_activity, (LONG64)GetTickCount64());
+}
+
+static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
+{
+    if (abort)
+        pf_relay_abort(c->relay, -1);
+    pf_ssh_channel_free(c->channel);
+    pf_relay_release(c->relay);
+    if (c->slot >= 0)
+        InterlockedDecrement(&m->slots[c->slot].active);
+    InterlockedDecrement(&m->active);
+    free(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* SOCKS5                                                             */
+/* ------------------------------------------------------------------ */
+
+static void socks_send(SOCKET s, const unsigned char *data, int len)
+{
+    /* Greeting and reply frames are tiny and loopback-bound; a client that
+       stops reading is dropped by the handshake deadline instead. */
+    send(s, (const char *)data, len, 0);
+}
+
+static void socks_send_reply(SOCKET s, unsigned char code)
+{
+    unsigned char reply[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
+
+    reply[1] = code;
+    socks_send(s, reply, (int)sizeof(reply));
+}
+
+/* Reads exactly want - have bytes: 1 complete, 0 need more, -1 failure. */
+static int socks_read(socks_conn *c)
+{
+    for (;;) {
+        int n;
+
+        if (c->have == c->want)
+            return 1;
+        n = recv(c->socket, (char *)c->buf + c->have,
+                 (int)(c->want - c->have), 0);
+        if (n == 0)
+            return -1;
+        if (n == SOCKET_ERROR) {
+            int error = WSAGetLastError();
+
+            if (error == WSAEWOULDBLOCK)
+                return 0;
+            return -1;
+        }
+        c->have += (size_t)n;
+    }
+}
+
+/* Advances the handshake. 1 = request handed to the SSH thread (pending),
+   0 = needs more bytes, -1 = drop the client (a reply may already be sent). */
+static int socks_advance(pf_forward_manager *m, socks_conn *c)
+{
+    for (;;) {
+        int rc;
+
+        if (c->have < c->want) {
+            rc = socks_read(c);
+            if (rc <= 0)
+                return rc;
+        }
+        switch (c->state) {
+        case SOCKS_GREET_HEADER:
+            if (c->buf[0] != 5 || c->buf[1] == 0)
+                return -1;
+            c->want = c->buf[1];
+            c->have = 0;
+            c->state = SOCKS_GREET_METHODS;
+            break;
+        case SOCKS_GREET_METHODS: {
+            unsigned char reply[2] = {5, 0xFF};
+            int none = 0;
+
+            for (size_t i = 0; i < c->want; i++)
+                if (c->buf[i] == 0)
+                    none = 1;
+            if (none)
+                reply[1] = 0;
+            socks_send(c->socket, reply, 2);
+            if (!none)
+                return -1;
+            c->want = 4;
+            c->have = 0;
+            c->state = SOCKS_REQ_HEADER;
+            break;
+        }
+        case SOCKS_REQ_HEADER:
+            if (c->buf[0] != 5 || c->buf[2] != 0)
+                return -1;
+            if (c->buf[1] != 1) { /* only CONNECT */
+                socks_send_reply(c->socket, 7);
+                return -1;
+            }
+            c->atyp = c->buf[3];
+            c->have = 0;
+            if (c->atyp == 1) {
+                c->want = 6;
+                c->state = SOCKS_REQ_ADDR;
+            } else if (c->atyp == 4) {
+                c->want = 18;
+                c->state = SOCKS_REQ_ADDR;
+            } else if (c->atyp == 3) {
+                c->want = 1;
+                c->state = SOCKS_REQ_DOMAIN_LEN;
+            } else {
+                socks_send_reply(c->socket, 8);
+                return -1;
+            }
+            break;
+        case SOCKS_REQ_DOMAIN_LEN:
+            if (c->buf[0] == 0) {
+                socks_send_reply(c->socket, 1);
+                return -1;
+            }
+            c->want = (size_t)c->buf[0] + 2;
+            c->have = 0;
+            c->state = SOCKS_REQ_ADDR;
+            break;
+        case SOCKS_REQ_ADDR: {
+            unsigned short port;
+            size_t address_len;
+
+            port = (unsigned short)((c->buf[c->want - 2] << 8) |
+                                    c->buf[c->want - 1]);
+            if (c->atyp == 3) {
+                address_len = c->want - 2;
+                for (size_t i = 0; i < address_len; i++) {
+                    unsigned char ch = c->buf[i];
+
+                    if (ch <= 0x20 || ch >= 0x7F)
+                        goto bad_request;
+                }
+                memcpy(c->host, c->buf, address_len);
+                c->host[address_len] = '\0';
+            } else {
+                int family = c->atyp == 1 ? AF_INET : AF_INET6;
+
+                c->want -= 2;
+                if (inet_ntop(family, c->buf, c->host,
+                              (socklen_t)sizeof(c->host)) == NULL)
+                    goto bad_request;
+            }
+            if (port == 0)
+                goto bad_request;
+            c->port = port;
+            c->state = SOCKS_WAIT;
+            c->pending = 1;
+            c->result = 0;
+            if (InterlockedCompareExchange(&m->socks_retiring, 0, 0) != 0) {
+                c->pending = 0;
+                socks_send_reply(c->socket, 5);
+                return -1;
+            }
+            if (pf_ssh_direct_open(m->ssh, c->host, c->port, c) != 0) {
+                c->pending = 0;
+                socks_send_reply(c->socket, 5);
+                return -1;
+            }
+            return 1;
+        bad_request:
+            socks_send_reply(c->socket, 1);
+            return -1;
+        }
+        default:
+            return -1;
+        }
+    }
+}
+
+/* Session thread: publish the opened channel or fail the waiting client. The
+   socket becomes IOCP-owned only on success; otherwise the SOCKS thread still
+   owns it and replies with a failure. */
+static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
+{
+    socks_conn *c = event->token;
+    channel_relay *relay;
+
+    if (c == NULL)
+        return;
+    if (event->channel != NULL &&
+        InterlockedCompareExchange(&m->active, 0, 0) < PF_FORWARD_CONNECTIONS) {
+        relay = calloc(1, sizeof(*relay));
+        if (relay != NULL) {
+            relay->channel = event->channel;
+            relay->relay = pf_relay_create(m->wake);
+            /* The success reply must precede any relayed byte, and the SOCKS
+               thread does not touch a pending socket, so send it here before
+               the IOCP worker takes ownership. */
+            if (relay->relay != NULL)
+                socks_send_reply(c->socket, 0);
+            if (relay->relay != NULL &&
+                pf_iocp_attach(m->iocp, relay->relay, c->socket) == 0) {
+                slot_attach(m, relay,
+                            (int)InterlockedCompareExchange(&m->socks_slot, 0, 0));
+                relay->next = m->channels;
+                m->channels = relay;
+                InterlockedIncrement(&m->active);
+                InterlockedExchange(&c->result, 1);
+                return;
+            }
+            if (relay->relay != NULL) {
+                /* Success was already sent; a second reply would corrupt
+                   the stream, so just drop the client. */
+                closesocket(c->socket);
+                InterlockedExchange(&c->result, 1);
+                pf_relay_release(relay->relay);
+                free(relay);
+                pf_ssh_channel_free(event->channel);
+                return;
+            }
+            free(relay);
+        }
+        pf_ssh_channel_free(event->channel);
+    } else if (event->channel != NULL) {
+        pf_ssh_channel_free(event->channel);
+    }
+    /* No wake event: the SOCKS loop polls pending results at a short cadence
+       while any client waits, so a missed signal cannot strand a client. */
+    InterlockedExchange(&c->result, -1);
+}
+
+static unsigned __stdcall socks_thread(void *opaque)
+{
+    pf_forward_manager *m = opaque;
+
+    for (;;) {
+        fd_set readable;
+        struct timeval tv;
+        socks_conn *c, **link;
+        int pending = 0;
+        int ready;
+
+        if (WaitForSingleObject(m->socks_stop, 0) == WAIT_OBJECT_0)
+            break;
+        FD_ZERO(&readable);
+        FD_SET(m->socks_listener, &readable);
+        for (c = m->socks_conns; c != NULL; c = c->next) {
+            if (c->pending)
+                pending = 1;
+            else
+                FD_SET(c->socket, &readable);
+        }
+        tv.tv_sec = 0;
+        tv.tv_usec = pending ? 5000 : 50000;
+        ready = select(0, &readable, NULL, NULL, &tv);
+        if (ready == SOCKET_ERROR && WSAGetLastError() != WSAEINTR)
+            break;
+        if (ready > 0 && FD_ISSET(m->socks_listener, &readable)) {
+            for (;;) {
+                u_long mode = 1;
+                SOCKET s = accept(m->socks_listener, NULL, NULL);
+
+                if (s == INVALID_SOCKET)
+                    break;
+                if (m->socks_count >= PF_SOCKS_CONNECTIONS) {
+                    closesocket(s);
+                    continue;
+                }
+                ioctlsocket(s, FIONBIO, &mode);
+                c = calloc(1, sizeof(*c));
+                if (c == NULL) {
+                    closesocket(s);
+                    continue;
+                }
+                c->socket = s;
+                c->state = SOCKS_GREET_HEADER;
+                c->want = 2;
+                c->deadline = GetTickCount();
+                c->next = m->socks_conns;
+                m->socks_conns = c;
+                m->socks_count++;
+            }
+        }
+        link = &m->socks_conns;
+        while (*link != NULL) {
+            int drop = 0;
+
+            c = *link;
+            if (c->pending) {
+                LONG result = InterlockedCompareExchange(&c->result, 0, 0);
+
+                if (result == 0) {
+                    /* The SSH deadline guarantees a result; keep waiting. */
+                    link = &c->next;
+                    continue;
+                }
+                /* Success: socket and reply already belong to IOCP. */
+                if (result < 0) {
+                    socks_send_reply(c->socket, 5);
+                    closesocket(c->socket);
+                }
+                drop = 1;
+            } else if (ready > 0 && FD_ISSET(c->socket, &readable)) {
+                int rc = socks_advance(m, c);
+
+                if (rc < 0)
+                    drop = 1;
+            }
+            if (!drop && !c->pending &&
+                GetTickCount() - c->deadline > PF_SOCKS_HANDSHAKE_MS)
+                drop = 1;
+            if (drop) {
+                *link = c->next;
+                if (!c->pending)
+                    closesocket(c->socket);
+                free(c);
+                m->socks_count--;
+            } else {
+                link = &c->next;
+            }
+        }
+    }
+    return 0;
+}
+
+static void socks_listener_close(pf_forward_manager *m)
+{
+    if (m->socks_listener != INVALID_SOCKET) {
+        closesocket(m->socks_listener);
+        m->socks_listener = INVALID_SOCKET;
+    }
+}
+
+/* Drops every client still in handshake (or one whose SSH result was already
+   consumed). Pending clients must all have a result by now: pf_ssh_stop()
+   delivers one for every accepted pf_ssh_direct_open(). */
+static void socks_conns_free(pf_forward_manager *m)
+{
+    socks_conn *c = m->socks_conns;
+
+    m->socks_conns = NULL;
+    m->socks_count = 0;
+    while (c != NULL) {
+        socks_conn *next = c->next;
+
+        if (InterlockedCompareExchange(&c->result, 0, 0) <= 0)
+            closesocket(c->socket);
+        free(c);
+        c = next;
+    }
+}
+
+static SOCKET socks_listen(const char *bind_addr, unsigned short port)
+{
+    struct sockaddr_in address;
+    u_long mode = 1;
+    SOCKET s;
+
+    if (port == 0)
+        return INVALID_SOCKET;
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET)
+        return INVALID_SOCKET;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (inet_pton(AF_INET, bind_addr, &address.sin_addr) != 1 ||
+        bind(s, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+        listen(s, 64) != 0 ||
+        ioctlsocket(s, FIONBIO, &mode) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+static void session_closing(void *opaque)
+{
+    pf_forward_manager *m = opaque;
+    channel_relay *c = m->channels;
+
+    m->channels = NULL;
+    while (c != NULL) {
+        channel_relay *next = c->next;
+        dispose_channel(m, c, 1);
+        c = next;
+    }
+    for (unsigned i = 0; i < m->count; i++)
+        InterlockedExchange(&m->slots[i].bound, 0);
+}
+
+static int pump_channel(pf_forward_manager *m, channel_relay *c)
+{
+    const void *readable;
+    void *writable;
+    size_t n;
+    int rc;
+
+    if (pf_relay_error(c->relay) || c->aborting) {
+        /* A nonblocking close may return SSH_AGAIN. Keep the channel on the
+           session thread until CLOSE is actually written; freeing it early
+           leaves the peer waiting for a channel that never ends. */
+        c->aborting = 1;
+        pf_relay_abort(c->relay, -1);
+        if (c->closing_since == 0)
+            c->closing_since = GetTickCount64();
+        rc = ssh_channel_close(c->channel);
+        if (rc == SSH_OK || rc == SSH_ERROR ||
+            GetTickCount64() - c->closing_since > 5000)
+            return 1;
+        return 0;
+    }
+    if (!pf_relay_is_connected(c->relay))
+        return 0;
+    for (unsigned budget = 0; budget < 16; budget++) {
+        n = pf_relay_peek(c->relay, PF_RELAY_TO_SSH, &readable);
+        if (n == 0)
+            break;
+        rc = ssh_channel_write(c->channel, readable, (uint32_t)n);
+        if (rc == SSH_ERROR)
+            return -1;
+        if (rc <= 0)
+            break;
+        pf_relay_consume(c->relay, PF_RELAY_TO_SSH, (size_t)rc);
+        slot_add_stats(m, c, 1, (size_t)rc);
+    }
+    /*
+     * New connections start paused until their local endpoint is up: data
+     * already queued for a refused target must not open a channel to a
+     * target that is accepting but never reads. session_tick() resumes it once
+     * the IOCP endpoint reports connected.
+     */
+    if (c->paused)
+        return 0;
+    if (!c->sent_eof && pf_relay_is_eof(c->relay, PF_RELAY_TO_SSH)) {
+        rc = ssh_channel_send_eof(c->channel);
+        if (rc == SSH_OK)
+            c->sent_eof = 1;
+        else if (rc != SSH_AGAIN)
+            return -1;
+    }
+    if (!c->read_eof) {
+        for (unsigned budget = 0; budget < 4; budget++) {
+            n = pf_relay_reserve(c->relay, PF_RELAY_TO_LOCAL, &writable);
+            if (n == 0)
+                break;
+            rc = ssh_channel_read_nonblocking(c->channel, writable, (uint32_t)n, 0);
+            pf_relay_commit(c->relay, PF_RELAY_TO_LOCAL, rc > 0 ? (size_t)rc : 0);
+            if (rc > 0)
+                slot_add_stats(m, c, 0, (size_t)rc);
+            if (rc == SSH_ERROR)
+                return -1;
+            if (rc <= 0)
+                break;
+        }
+        if (ssh_channel_is_eof(c->channel) && ssh_channel_poll(c->channel, 0) <= 0) {
+            c->read_eof = 1;
+            pf_relay_eof(c->relay, PF_RELAY_TO_LOCAL);
+        }
+    }
+    if (c->sent_eof && c->read_eof &&
+        (pf_relay_is_eof(c->relay, PF_RELAY_TO_LOCAL) ||
+         (c->read_eof && pf_relay_error(c->relay)))) {
+        if (c->closing_since == 0)
+            c->closing_since = GetTickCount64();
+        rc = ssh_channel_close(c->channel);
+        if (rc == SSH_OK)
+            return 1;
+        if (rc != SSH_AGAIN || GetTickCount64() - c->closing_since > 5000)
+            return -1;
+    }
+    return 0;
+}
+
+static int session_tick(void *opaque)
+{
+    pf_forward_manager *m = opaque;
+    channel_relay **link = &m->channels;
+    int live = 0;
+
+    while (*link != NULL) {
+        channel_relay *c = *link;
+        int rc;
+
+        if (c->slot >= 0 &&
+            c->revoke != InterlockedCompareExchange(&m->slots[c->slot].revoke,
+                                                    0, 0)) {
+            /* The row was removed, disabled or redefined: drop its relays. */
+            *link = c->next;
+            dispose_channel(m, c, 1);
+            continue;
+        }
+        if (c->paused && pf_relay_is_connected(c->relay)) {
+            pf_relay_connected(c->relay);
+            c->paused = 0;
+        }
+        rc = pump_channel(m, c);
+        if (rc != 0) {
+            *link = c->next;
+            dispose_channel(m, c, rc < 0);
+        } else {
+            link = &c->next;
+            live++;
+        }
+    }
+    if (m->channels == NULL)
+        return 0;
+    return live;
+}
+
+static void session_event(const pf_ssh_event *event, void *opaque)
+{
+    pf_forward_manager *m = opaque;
+    channel_relay *c;
+    unsigned slot = PF_NO_SLOT;
+    unsigned short local_port = 0;
+    int enabled = 0;
+
+    if (event->type == PF_SSH_EV_DIRECT) {
+        socks_complete(m, event);
+        return;
+    }
+    if (event->type == PF_SSH_EV_FORWARD_BOUND) {
+        EnterCriticalSection(&m->rules_lock);
+        if (event->rule < m->forward_count)
+            slot = m->forward_index[event->rule];
+        LeaveCriticalSection(&m->rules_lock);
+        if (slot != PF_NO_SLOT)
+            InterlockedExchange(&m->slots[slot].bound, (LONG)event->port);
+        return;
+    }
+    if (event->type != PF_SSH_EV_CHANNEL)
+        return;
+    /* pf_ssh_start starts its thread immediately. Publish manager handles
+       before a channel callback is allowed to allocate a socket endpoint. */
+    WaitForSingleObject(m->initialized, INFINITE);
+    EnterCriticalSection(&m->rules_lock);
+    if (event->rule < m->forward_count) {
+        slot = m->forward_index[event->rule];
+        local_port = m->slots[slot].rule.local_port;
+        enabled = m->slots[slot].enabled;
+    }
+    LeaveCriticalSection(&m->rules_lock);
+    if (slot == PF_NO_SLOT || !enabled ||
+        InterlockedCompareExchange(&m->active, 0, 0) >= PF_FORWARD_CONNECTIONS) {
+        pf_ssh_channel_free(event->channel);
+        return;
+    }
+    c = calloc(1, sizeof(*c));
+    if (c == NULL) {
+        pf_ssh_channel_free(event->channel);
+        return;
+    }
+    c->channel = event->channel;
+    c->paused = 1;
+    c->relay = pf_relay_create(m->wake);
+    if (c->relay == NULL ||
+        pf_iocp_connect(m->iocp, c->relay, local_port, 10000) != 0) {
+        pf_relay_release(c->relay);
+        pf_ssh_channel_free(c->channel);
+        free(c);
+        return;
+    }
+    slot_attach(m, c, (int)slot);
+    c->next = m->channels;
+    m->channels = c;
+    InterlockedIncrement(&m->active);
+}
+
+static int validate_rules(const pf_rule *rules, unsigned count)
+{
+    int socks = 0;
+
+    if (count > PF_CONFIG_MAX_RULES || (count != 0 && rules == NULL))
+        return -1;
+    for (unsigned i = 0; i < count; i++) {
+        if (rules[i].kind == PF_RULE_SOCKS) {
+            if (socks || rules[i].local_port == 0)
+                return -1;
+            socks = 1;
+            continue;
+        }
+        if (rules[i].kind != PF_RULE_FORWARD || rules[i].local_port == 0)
+            return -1;
+        for (unsigned j = 0; j < i; j++) {
+            if (rules[j].kind == PF_RULE_FORWARD &&
+                rules[i].remote_port != 0 &&
+                rules[i].remote_port == rules[j].remote_port)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/* Enabled forward rows become the SSH table, in row order. */
+static void build_table(const pf_forward_rule *rules, unsigned count,
+                        const char *remote_bind, pf_ssh_forward *forwards,
+                        unsigned *forward_count, unsigned *forward_index,
+                        unsigned *socks_slot)
+{
+    *forward_count = 0;
+    *socks_slot = PF_NO_SLOT;
+    for (unsigned i = 0; i < count; i++) {
+        if (rules[i].rule.kind == PF_RULE_SOCKS) {
+            *socks_slot = i;
+            continue;
+        }
+        if (!rules[i].enabled)
+            continue;
+        memset(&forwards[*forward_count], 0, sizeof(forwards[*forward_count]));
+        strcpy(forwards[*forward_count].address, remote_bind);
+        forwards[*forward_count].port = rules[i].rule.remote_port;
+        forward_index[*forward_count] = i;
+        (*forward_count)++;
+    }
+}
+
+int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
+                     const pf_rule *rules, unsigned count,
+                     const char *remote_bind, const char *socks_bind)
+{
+    pf_forward_manager *m;
+    pf_ssh_callbacks callbacks = {0};
+    pf_ssh_forward forwards[PF_CONFIG_MAX_RULES];
+    pf_forward_rule initial[PF_CONFIG_MAX_RULES];
+    unsigned forward_count = 0;
+    unsigned socks_slot = PF_NO_SLOT;
+    unsigned socks_port = 0;
+
+    if (out == NULL)
+        return -1;
+    *out = NULL;
+    if (options == NULL || remote_bind == NULL)
+        return -1;
+    if (socks_bind == NULL)
+        socks_bind = "127.0.0.1";
+    if (strlen(remote_bind) >= 64 || strlen(socks_bind) >= 64 ||
+        validate_rules(rules, count) != 0)
+        return -1;
+
+    for (unsigned i = 0; i < count; i++) {
+        initial[i].rule = rules[i];
+        initial[i].enabled = 1;
+    }
+
+    m = calloc(1, sizeof(*m));
+    if (m == NULL)
+        return -1;
+    m->socks_listener = INVALID_SOCKET;
+    InitializeCriticalSection(&m->rules_lock);
+    m->count = count;
+    m->socks_slot = PF_NO_SLOT;
+    snprintf(m->remote_bind, sizeof(m->remote_bind), "%s", remote_bind);
+    snprintf(m->socks_bind, sizeof(m->socks_bind), "%s", socks_bind);
+    build_table(initial, count, remote_bind, forwards, &forward_count,
+                m->forward_index, &socks_slot);
+    m->forward_count = forward_count;
+    m->socks_slot = (LONG)socks_slot;
+
+    for (unsigned i = 0; i < count; i++) {
+        m->slots[i].rule = rules[i];
+        m->slots[i].enabled = 1;
+        if (rules[i].kind == PF_RULE_SOCKS) {
+            socks_port = rules[i].local_port;
+            m->slots[i].bound = (LONG)socks_port;
+        }
+    }
+
+    m->initialized = CreateEventW(NULL, TRUE, FALSE, NULL);
+    m->socks_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    /* pf_iocp_start() owns WSAStartup; the listener needs it first. */
+    if (m->initialized == NULL || m->socks_stop == NULL ||
+        pf_iocp_start(&m->iocp) != 0)
+        goto fail;
+    if (socks_port != 0) {
+        m->socks_listener = socks_listen(socks_bind, (unsigned short)socks_port);
+        if (m->socks_listener == INVALID_SOCKET) {
+            pf_log_write(PF_LOG_ERROR, "socks: bind %s:%u failed (error %d)",
+                         socks_bind, socks_port, WSAGetLastError());
+            goto fail;
+        }
+        m->socks_port = (LONG)socks_port;
+        if (strcmp(socks_bind, "127.0.0.1") != 0)
+            pf_log_write(PF_LOG_WARN,
+                         "socks: listening on non-loopback address %s", socks_bind);
+    }
+    callbacks.on_event = session_event;
+    callbacks.on_tick = session_tick;
+    callbacks.on_session_closing = session_closing;
+    if (pf_ssh_start(&m->ssh, options, &callbacks, m) != 0)
+        goto fail;
+    m->wake = pf_ssh_duplicate_wake(m->ssh);
+    if (m->wake == NULL)
+        goto fail;
+    if (pf_ssh_set_forwards(m->ssh, forwards, m->forward_count) != 0)
+        goto fail;
+    SetEvent(m->initialized);
+    if (m->socks_listener != INVALID_SOCKET) {
+        m->socks_thread = (HANDLE)_beginthreadex(NULL, 0, socks_thread, m, 0,
+                                                 NULL);
+        if (m->socks_thread == NULL)
+            goto fail;
+    }
+    *out = m;
+    return 0;
+fail:
+    if (m->initialized != NULL)
+        SetEvent(m->initialized);
+    pf_forward_stop(m);
+    return -1;
+}
+
+void pf_forward_stop(pf_forward_manager *m)
+{
+    channel_relay *c;
+
+    if (m == NULL)
+        return;
+    if (m->initialized != NULL)
+        SetEvent(m->initialized);
+    InterlockedExchange(&m->socks_retiring, 1);
+    /* Join the SOCKS thread first so it can never call into a freed pf_ssh.
+       Its client list stays allocated: pf_ssh_stop() then delivers a result
+       to every pending token, after which the list is freed here. */
+    if (m->socks_thread != NULL) {
+        SetEvent(m->socks_stop);
+        WaitForSingleObject(m->socks_thread, INFINITE);
+        CloseHandle(m->socks_thread);
+        m->socks_thread = NULL;
+    }
+    socks_listener_close(m);
+    InterlockedExchange(&m->socks_port, 0);
+    if (m->ssh != NULL)
+        pf_ssh_stop(m->ssh);
+    socks_conns_free(m);
+    if (m->iocp != NULL)
+        pf_iocp_stop(m->iocp);
+    c = m->channels;
+    m->channels = NULL;
+    while (c != NULL) {
+        channel_relay *next = c->next;
+        dispose_channel(m, c, 1);
+        c = next;
+    }
+    if (m->wake != NULL)
+        CloseHandle(m->wake);
+    if (m->initialized != NULL)
+        CloseHandle(m->initialized);
+    if (m->socks_stop != NULL)
+        CloseHandle(m->socks_stop);
+    DeleteCriticalSection(&m->rules_lock);
+    free(m);
+}
+
+/* Replaces one rule's local target without touching the remote listener.
+   Existing channels keep the target they were opened with. Full rule index
+   (SOCKS rows are rejected). */
+int pf_forward_set_rule(pf_forward_manager *m, unsigned rule,
+                        unsigned short local_port)
+{
+    if (m == NULL || local_port == 0)
+        return -1;
+    EnterCriticalSection(&m->rules_lock);
+    if (rule >= m->count ||
+        m->slots[rule].rule.kind != PF_RULE_FORWARD) {
+        LeaveCriticalSection(&m->rules_lock);
+        return -1;
+    }
+    m->slots[rule].rule.local_port = local_port;
+    LeaveCriticalSection(&m->rules_lock);
+    return 0;
+}
+
+int pf_forward_get_rule(pf_forward_manager *m, unsigned index,
+                        pf_forward_rule_status *out)
+{
+    if (m == NULL || out == NULL)
+        return -1;
+    memset(out, 0, sizeof(*out));
+
+    EnterCriticalSection(&m->rules_lock);
+    if (index >= m->count) {
+        LeaveCriticalSection(&m->rules_lock);
+        return -1;
+    }
+    out->enabled = m->slots[index].enabled;
+    LeaveCriticalSection(&m->rules_lock);
+
+    out->bound_port =
+        (unsigned)InterlockedCompareExchange(&m->slots[index].bound, 0, 0);
+    out->to_remote = (unsigned long long)InterlockedCompareExchange64(
+        &m->slots[index].to_remote, 0, 0);
+    out->to_local = (unsigned long long)InterlockedCompareExchange64(
+        &m->slots[index].to_local, 0, 0);
+    out->last_activity_ms = (unsigned long long)InterlockedCompareExchange64(
+        &m->slots[index].last_activity, 0, 0);
+    out->active = (unsigned)InterlockedCompareExchange(
+        &m->slots[index].active, 0, 0);
+    out->total = (unsigned)InterlockedCompareExchange(
+        &m->slots[index].total, 0, 0);
+    return 0;
+}
+
+int pf_forward_set_enabled(pf_forward_manager *m, unsigned index, int enabled)
+{
+    pf_forward_rule rows[PF_CONFIG_MAX_RULES];
+    unsigned count;
+    char remote_bind[64];
+    char socks_bind[64];
+
+    if (m == NULL)
+        return -1;
+    EnterCriticalSection(&m->rules_lock);
+    if (index >= m->count) {
+        LeaveCriticalSection(&m->rules_lock);
+        return -1;
+    }
+    count = m->count;
+    for (unsigned i = 0; i < count; i++) {
+        rows[i].rule = m->slots[i].rule;
+        rows[i].enabled = m->slots[i].enabled;
+    }
+    snprintf(remote_bind, sizeof(remote_bind), "%s", m->remote_bind);
+    snprintf(socks_bind, sizeof(socks_bind), "%s", m->socks_bind);
+    LeaveCriticalSection(&m->rules_lock);
+
+    rows[index].enabled = enabled != 0;
+    return pf_forward_apply_rules(m, rows, count, remote_bind, socks_bind);
+}
+
+static int validate_rows(const pf_forward_rule *rules, unsigned count)
+{
+    pf_rule plain[PF_CONFIG_MAX_RULES];
+
+    if (count > PF_CONFIG_MAX_RULES || (count != 0 && rules == NULL))
+        return -1;
+    for (unsigned i = 0; i < count; i++)
+        plain[i] = rules[i].rule;
+    return validate_rules(plain, count);
+}
+
+static int row_equals(const pf_forward_rule *rules, unsigned index,
+                      const forward_slot *slot)
+{
+    return rules[index].rule.kind == slot->rule.kind &&
+           rules[index].rule.remote_port == slot->rule.remote_port &&
+           rules[index].rule.local_port == slot->rule.local_port &&
+           (rules[index].enabled != 0) == (slot->enabled != 0);
+}
+
+/* keep_bound is set when only the local target changed: the remote listener
+   stays as it is and no BOUND event will arrive to restore the port. */
+static void slot_reset(forward_slot *slot, int keep_bound)
+{
+    InterlockedIncrement(&slot->revoke);
+    InterlockedIncrement(&slot->stats_epoch);
+    InterlockedExchange(&slot->total, 0);
+    InterlockedExchange64(&slot->to_remote, 0);
+    InterlockedExchange64(&slot->to_local, 0);
+    InterlockedExchange64(&slot->last_activity, 0);
+    if (!keep_bound)
+        InterlockedExchange(&slot->bound, 0);
+}
+
+/* Stops the listener and every handshaking client, then lets the SSH thread
+   cancel its in-flight direct opens before the client list is freed. */
+static void socks_listener_stop(pf_forward_manager *m)
+{
+    InterlockedExchange(&m->socks_retiring, 1);
+    if (m->socks_thread != NULL) {
+        SetEvent(m->socks_stop);
+        WaitForSingleObject(m->socks_thread, INFINITE);
+        CloseHandle(m->socks_thread);
+        m->socks_thread = NULL;
+    }
+    ResetEvent(m->socks_stop);
+    socks_listener_close(m);
+    if (m->ssh != NULL && pf_ssh_cancel_direct(m->ssh, 5000) != 0)
+        pf_log_write(PF_LOG_WARN,
+                     "socks: in-flight direct opens did not cancel in time");
+    socks_conns_free(m);
+    InterlockedExchange(&m->socks_port, 0);
+    if (m->socks_slot >= 0)
+        InterlockedExchange(
+            &m->slots[(unsigned)m->socks_slot].bound, 0);
+    InterlockedExchange(&m->socks_retiring, 0);
+}
+
+int pf_forward_apply_rules(pf_forward_manager *m,
+                           const pf_forward_rule *rules, unsigned count,
+                           const char *remote_bind, const char *socks_bind)
+{
+    pf_ssh_forward forwards[PF_CONFIG_MAX_RULES];
+    unsigned forward_index[PF_CONFIG_MAX_RULES];
+    unsigned forward_count = 0;
+    unsigned new_socks = PF_NO_SLOT;
+    unsigned old_socks;
+    unsigned old_count;
+    unsigned old_forward_count;
+    int forward_changed;
+    int socks_changed;
+    int new_socks_enabled;
+
+    if (m == NULL || remote_bind == NULL)
+        return -1;
+    if (socks_bind == NULL)
+        socks_bind = "127.0.0.1";
+    if (strlen(remote_bind) >= 64 || strlen(socks_bind) >= 64 ||
+        validate_rows(rules, count) != 0)
+        return -1;
+
+    build_table(rules, count, remote_bind, forwards, &forward_count,
+                forward_index, &new_socks);
+    new_socks_enabled = new_socks != PF_NO_SLOT && rules[new_socks].enabled;
+
+    EnterCriticalSection(&m->rules_lock);
+    old_count = m->count;
+    old_forward_count = m->forward_count;
+    old_socks = (unsigned)m->socks_slot;
+
+    forward_changed = strcmp(remote_bind, m->remote_bind) != 0 ||
+                      forward_count != old_forward_count;
+    if (!forward_changed) {
+        for (unsigned k = 0; k < forward_count; k++) {
+            if (m->forward_index[k] != forward_index[k] ||
+                m->slots[forward_index[k]].rule.remote_port !=
+                    rules[forward_index[k]].rule.remote_port) {
+                forward_changed = 1;
+                break;
+            }
+        }
+    }
+
+    socks_changed = new_socks != old_socks ||
+                    strcmp(socks_bind, m->socks_bind) != 0;
+    if (!socks_changed && new_socks != PF_NO_SLOT) {
+        socks_changed =
+            (rules[new_socks].enabled != 0) !=
+                (m->slots[old_socks].enabled != 0) ||
+            (new_socks_enabled &&
+             rules[new_socks].rule.local_port !=
+                 m->slots[old_socks].rule.local_port);
+    }
+
+    for (unsigned i = 0; i < count; i++) {
+        int keep_bound = 0;
+
+        if (i >= old_count || !row_equals(rules, i, &m->slots[i])) {
+            if (i < old_count &&
+                rules[i].rule.kind == m->slots[i].rule.kind &&
+                rules[i].rule.remote_port == m->slots[i].rule.remote_port &&
+                (rules[i].enabled != 0) == (m->slots[i].enabled != 0))
+                keep_bound = 1; /* only the local target changed */
+            slot_reset(&m->slots[i], keep_bound);
+        }
+        m->slots[i].rule = rules[i].rule;
+        m->slots[i].enabled = rules[i].enabled ? 1 : 0;
+    }
+    for (unsigned i = count; i < old_count; i++) {
+        slot_reset(&m->slots[i], 0);
+        m->slots[i].enabled = 0;
+    }
+
+    m->count = count;
+    m->forward_count = forward_count;
+    for (unsigned k = 0; k < forward_count; k++)
+        m->forward_index[k] = forward_index[k];
+    m->socks_slot = (LONG)new_socks;
+    snprintf(m->remote_bind, sizeof(m->remote_bind), "%s", remote_bind);
+    snprintf(m->socks_bind, sizeof(m->socks_bind), "%s", socks_bind);
+    if (forward_changed) {
+        for (unsigned k = 0; k < forward_count; k++)
+            InterlockedExchange(&m->slots[forward_index[k]].bound, 0);
+    }
+    LeaveCriticalSection(&m->rules_lock);
+
+    if (forward_changed) {
+        if (pf_ssh_set_forwards(m->ssh, forwards, forward_count) != 0) {
+            pf_log_write(PF_LOG_ERROR,
+                         "forward: apply failed (session not available)");
+            return -1;
+        }
+        pf_log_write(PF_LOG_INFO, "forward: applied %u remote rule(s)",
+                     forward_count);
+    }
+
+    if (socks_changed) {
+        socks_listener_stop(m);
+        if (new_socks_enabled) {
+            unsigned short port = rules[new_socks].rule.local_port;
+
+            m->socks_listener = socks_listen(m->socks_bind, port);
+            if (m->socks_listener == INVALID_SOCKET) {
+                pf_log_write(PF_LOG_ERROR, "socks: bind %s:%u failed (error %d)",
+                             m->socks_bind, (unsigned)port, WSAGetLastError());
+                return -1;
+            }
+            InterlockedExchange(&m->socks_port, (LONG)port);
+            if (m->socks_slot >= 0)
+                InterlockedExchange(
+                    &m->slots[(unsigned)m->socks_slot].bound, (LONG)port);
+            if (strcmp(m->socks_bind, "127.0.0.1") != 0)
+                pf_log_write(PF_LOG_WARN,
+                             "socks: listening on non-loopback address %s",
+                             m->socks_bind);
+            m->socks_thread = (HANDLE)_beginthreadex(NULL, 0, socks_thread, m,
+                                                     0, NULL);
+            if (m->socks_thread == NULL) {
+                socks_listener_close(m);
+                InterlockedExchange(&m->socks_port, 0);
+                if (m->socks_slot >= 0)
+                    InterlockedExchange(
+                        &m->slots[(unsigned)m->socks_slot].bound, 0);
+                pf_log_write(PF_LOG_ERROR,
+                             "socks: cannot start listener thread");
+                return -1;
+            }
+            pf_log_write(PF_LOG_INFO, "socks: listening on %s:%u",
+                         m->socks_bind, (unsigned)port);
+        }
+    }
+    return 0;
+}
+
+int pf_forward_exec(pf_forward_manager *m, const char *command,
+                    pf_ssh_exec_cb cb, void *opaque)
+{
+    if (m == NULL || command == NULL)
+        return -1;
+    return pf_ssh_exec(m->ssh, command, cb, opaque);
+}
+
+pf_ssh *pf_forward_ssh(pf_forward_manager *m)
+{
+    return m != NULL ? m->ssh : NULL;
+}
+
+pf_ssh_state pf_forward_state(pf_forward_manager *m, char *detail, size_t capacity)
+{
+    return pf_ssh_get_state(m != NULL ? m->ssh : NULL, detail, capacity);
+}
+
+void pf_forward_get_info(pf_forward_manager *m, pf_ssh_info *out)
+{
+    pf_ssh_get_info(m != NULL ? m->ssh : NULL, out);
+}
+
+unsigned pf_forward_bound_port(pf_forward_manager *m, unsigned rule)
+{
+    if (m == NULL || rule >= m->count)
+        return 0;
+    return (unsigned)InterlockedCompareExchange(&m->slots[rule].bound, 0, 0);
+}
+
+unsigned pf_forward_socks_port(pf_forward_manager *m)
+{
+    if (m == NULL)
+        return 0;
+    return (unsigned)InterlockedCompareExchange(&m->socks_port, 0, 0);
+}
+
+unsigned pf_forward_active(pf_forward_manager *m)
+{
+    return m != NULL ? (unsigned)InterlockedCompareExchange(&m->active, 0, 0) : 0;
+}

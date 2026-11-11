@@ -1,0 +1,31 @@
+#ifndef PF_MOCK_SSHD_H
+#define PF_MOCK_SSHD_H
+
+#include <stddef.h>
+
+/*
+ * Minimal in-process SSH server used by the tests. It speaks real SSH
+ * (libssh server mode) on 127.0.0.1, accepts password authentication and
+ * ignores everything else. It never touches the network beyond the loopback
+ * listener the test created.
+ */
+
+typedef struct pf_mock_sshd pf_mock_sshd;
+
+int pf_mock_sshd_start(pf_mock_sshd **out, const char *user,
+                       const char *password, unsigned short *port_out);
+
+void pf_mock_sshd_stop(pf_mock_sshd *s);
+
+/* Writes "ssh-ed25519 <base64>" for this server's host key. 0 on success. */
+int pf_mock_sshd_hostkey(pf_mock_sshd *s, char *dst, size_t dst_cb);
+
+/* Number of accepted TCP connections; used to prove a reconnect happened. */
+int pf_mock_sshd_connections(pf_mock_sshd *s);
+
+/* Abruptly closes the currently connected client (if any). Returns 0 if a
+   client was connected, -1 otherwise. The listener keeps running. */
+int pf_mock_sshd_drop_client(pf_mock_sshd *s);
+int pf_mock_sshd_shell_pty(pf_mock_sshd *s, unsigned *cols, unsigned *rows);
+
+#endif /* PF_MOCK_SSHD_H */

@@ -1,0 +1,1366 @@
+#include "forward.h"
+
+#include "app.h"
+#include "sftp_client.h"
+#include "log.h"
+#include "util.h"
+
+#include <process.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PF_APP_QUEUE 16
+
+typedef enum {
+    APP_CMD_CONNECT = 1,
+    APP_CMD_DISCONNECT,
+    APP_CMD_TERMINAL_CONNECT,
+    APP_CMD_TERMINAL_DISCONNECT,
+    APP_CMD_SFTP_CONNECT,
+    APP_CMD_SFTP_DISCONNECT,
+    APP_CMD_SAVE,
+    APP_CMD_RULE_ADD,
+    APP_CMD_RULE_REMOVE,
+    APP_CMD_RULE_RESTORE,
+    APP_CMD_RULE_ENABLE,
+    APP_CMD_RULE_ENABLE_ALL,
+    APP_CMD_EXEC,
+    APP_CMD_SHELL_START,
+    APP_CMD_SHELL_WRITE,
+    APP_CMD_SHELL_INTERRUPT,
+    APP_CMD_SHELL_RESIZE
+} app_cmd_kind;
+
+typedef struct {
+    app_cmd_kind kind;
+    pf_app_credentials creds;
+    char *password; /* owned copy handed to creds.password */
+    pf_rule rule;   /* RULE_ADD / RULE_RESTORE */
+    int index;      /* RULE_REMOVE / RULE_RESTORE / RULE_ENABLE */
+    int enabled;    /* RULE_RESTORE / RULE_ENABLE / RULE_ENABLE_ALL */
+    unsigned cols;
+    unsigned rows;
+    char *exec_cmd; /* EXEC, owned copy */
+    unsigned generation;
+    size_t shell_length;
+    char *shell_input; /* SHELL_WRITE, owned copy */
+} app_cmd;
+
+/*
+ * The sink runs on whichever thread emitted the line, so it only converts the
+ * text and posts it. The window handle travels as the sink context, which is
+ * swapped under the logger's lock in pf_app_shutdown(); a message posted to an
+ * already destroyed window is harmless.
+ */
+static void app_log_sink(pf_log_level level, const char *line, void *ctx)
+{
+    HWND window = (HWND)ctx;
+    wchar_t *text;
+
+    if (window == NULL || line == NULL)
+        return;
+
+    text = pf_utf8_to_wide_dup(line);
+    if (text == NULL)
+        return;
+
+    if (!PostMessageW(window, PF_WM_APP_LOG, (WPARAM)level, (LPARAM)text))
+        free(text);
+}
+
+static pf_config g_config;
+static pf_forward_manager *g_manager;
+static pf_ssh *g_terminal_ssh;
+static pf_app_state g_terminal_state;
+static char g_terminal_detail[512];
+static int g_terminal_shell_requested;
+static int g_terminal_ready;
+static LONG g_terminal_generation;
+static LONG g_terminal_shell_closed;
+static unsigned g_terminal_cols = 80, g_terminal_rows = 24;
+#ifdef PF_APP_TEST
+static wchar_t g_test_known_hosts[1024];
+#endif
+static pf_app_state g_state = PF_APP_OFFLINE;
+static pf_ssh_state g_ssh_state = PF_SSH_STOPPED;
+static pf_ssh_info g_info;
+static char g_detail[512];
+static int g_legacy_migrated;
+static int g_password_lost;
+static int g_rule_enabled;
+static int g_rule_bound;
+static unsigned g_active;
+static unsigned long long g_to_remote;
+static unsigned long long g_to_local;
+static int g_rule_bits[PF_CONFIG_MAX_RULES];
+static pf_app_rule g_rows[PF_CONFIG_MAX_RULES];
+static unsigned g_rules_seq;
+
+/* Protects the command queue, the snapshot and the password view. The config
+   itself is owned by the control thread. */
+static CRITICAL_SECTION g_lock;
+static CONDITION_VARIABLE g_cv;
+static app_cmd g_queue[PF_APP_QUEUE];
+static unsigned g_qhead;
+static unsigned g_qtail;
+static unsigned g_qcount;
+static int g_stop;
+static HANDLE g_thread;
+static pf_app_snapshot g_snap;
+static char *g_password_view;
+static HWND g_ui_window; /* main window for PF_WM_APP_TERM posts */
+
+/* Posts one terminal line to the UI. The GUI thread owns and frees the text. */
+static void term_post(int kind, const char *utf8)
+{
+    wchar_t *text;
+
+    if (g_ui_window == NULL || utf8 == NULL)
+        return;
+    text = pf_utf8_to_wide_dup(utf8);
+    if (text == NULL)
+        return;
+    if (!PostMessageW(g_ui_window, PF_WM_APP_TERM, (WPARAM)(((unsigned)InterlockedCompareExchange(&g_terminal_generation, 0, 0) << 8) | (unsigned)kind), (LPARAM)text))
+        free(text);
+}
+
+static void copy_string(char *dst, size_t dst_cb, const char *src)
+{
+    if (dst == NULL || dst_cb == 0)
+        return;
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    snprintf(dst, dst_cb, "%s", src);
+}
+
+static void cmd_clear(app_cmd *cmd)
+{
+    if (cmd->password != NULL) {
+        SecureZeroMemory(cmd->password, strlen(cmd->password));
+        free(cmd->password);
+    }
+    free(cmd->exec_cmd);
+    free(cmd->shell_input);
+    SecureZeroMemory(cmd, sizeof(*cmd));
+}
+
+static int queue_push(const app_cmd *cmd)
+{
+    int rc = -1;
+
+    EnterCriticalSection(&g_lock);
+    if (g_stop) {
+        /* shutting down; the caller still owns the password */
+    } else if (g_qcount < PF_APP_QUEUE) {
+        g_queue[g_qtail] = *cmd;
+        g_qtail = (g_qtail + 1) % PF_APP_QUEUE;
+        g_qcount++;
+        WakeConditionVariable(&g_cv);
+        rc = 0;
+    }
+    LeaveCriticalSection(&g_lock);
+    return rc;
+}
+
+static void set_password_view(const char *utf8)
+{
+    char *copy = NULL;
+
+    if (utf8 != NULL && *utf8 != '\0') {
+        copy = pf_utf8_dup(utf8);
+        if (copy == NULL)
+            return;
+    }
+
+    EnterCriticalSection(&g_lock);
+    if (g_password_view != NULL) {
+        SecureZeroMemory(g_password_view, strlen(g_password_view));
+        free(g_password_view);
+    }
+    g_password_view = copy;
+    LeaveCriticalSection(&g_lock);
+}
+
+static void save_config(void)
+{
+    wchar_t path[1024];
+#ifdef PF_APP_TEST
+    if (g_test_known_hosts[0]) return;
+#endif
+
+    if (pf_config_default_path(path, 1024) != 0) {
+        pf_log_write(PF_LOG_WARN, "无法定位 cfg.ini，配置未保存");
+        return;
+    }
+    if (pf_config_save(&g_config, path) != 0)
+        pf_log_write(PF_LOG_WARN, "写入 cfg.ini 失败");
+}
+
+static void config_from_creds(const pf_app_credentials *creds)
+{
+    copy_string(g_config.host, sizeof(g_config.host), creds->host);
+    g_config.port = creds->port != 0 ? creds->port : 22;
+    copy_string(g_config.user, sizeof(g_config.user),
+                creds->user[0] != '\0' ? creds->user : "root");
+    wcscpy(g_config.key_path, creds->key_path);
+    g_config.auth_mode = creds->auth_mode;
+    g_config.start_minimized = creds->start_minimized;
+    g_config.autostart = creds->autostart;
+    g_config.auto_reconnect = creds->auto_reconnect;
+    g_config.theme = creds->theme;
+    wcsncpy(g_config.terminal_font, creds->terminal_font, LF_FACESIZE - 1);
+    g_config.terminal_font[LF_FACESIZE - 1] = L'\0';
+    if (creds->terminal_font_px >= 12 && creds->terminal_font_px <= 48)
+        g_config.terminal_font_px = creds->terminal_font_px;
+    g_config.terminal_highlight = creds->terminal_highlight != 0;
+    if (creds->terminal_scheme >= 0 && creds->terminal_scheme <= 1)
+        g_config.terminal_scheme = creds->terminal_scheme;
+
+    if (g_config.password != NULL) {
+        SecureZeroMemory(g_config.password, strlen(g_config.password));
+        free(g_config.password);
+        g_config.password = NULL;
+    }
+    if (creds->password != NULL && creds->password[0] != '\0')
+        g_config.password = pf_utf8_dup(creds->password);
+
+    set_password_view(g_config.password);
+}
+
+static void set_fatal(const char *message)
+{
+    g_state = PF_APP_FATAL;
+    copy_string(g_detail, sizeof(g_detail), message);
+    pf_log_write(PF_LOG_ERROR, "%s", message);
+}
+
+static void clear_session(void)
+{
+    memset(&g_info, 0, sizeof(g_info));
+    g_info.state = PF_SSH_STOPPED;
+    g_detail[0] = '\0';
+    g_ssh_state = PF_SSH_STOPPED;
+    g_state = PF_APP_OFFLINE;
+}
+
+/* ---------------------------------------------------------------- */
+/* Rule editing helpers (control thread only)                       */
+/* ---------------------------------------------------------------- */
+
+typedef struct {
+    pf_rule rules[PF_CONFIG_MAX_RULES];
+    int bits[PF_CONFIG_MAX_RULES];
+    int count;
+} rule_backup;
+
+static void rules_backup_save(rule_backup *backup)
+{
+    backup->count = g_config.rule_count;
+    memcpy(backup->rules, g_config.rules,
+           (size_t)backup->count * sizeof(pf_rule));
+    memcpy(backup->bits, g_rule_bits,
+           (size_t)backup->count * sizeof(int));
+}
+
+static void rules_backup_restore(const rule_backup *backup)
+{
+    g_config.rule_count = backup->count;
+    memcpy(g_config.rules, backup->rules,
+           (size_t)backup->count * sizeof(pf_rule));
+    memcpy(g_rule_bits, backup->bits, (size_t)backup->count * sizeof(int));
+}
+
+/* Pushes the persisted rules plus runtime switches into the live session.
+   Returns 0 when offline (nothing to apply). */
+static int apply_runtime_rules(void)
+{
+    pf_forward_rule rows[PF_CONFIG_MAX_RULES];
+    unsigned count = (unsigned)g_config.rule_count;
+
+    if (g_manager == NULL)
+        return 0;
+    for (unsigned i = 0; i < count; i++) {
+        rows[i].rule = g_config.rules[i];
+        rows[i].enabled = g_rule_bits[i] != 0;
+    }
+    return pf_forward_apply_rules(g_manager, rows, count, "0.0.0.0",
+                                  g_config.socks_bind);
+}
+
+static int count_socks_rules(void)
+{
+    int count = 0;
+
+    for (int i = 0; i < g_config.rule_count; i++) {
+        if (g_config.rules[i].kind == PF_RULE_SOCKS)
+            count++;
+    }
+    return count;
+}
+
+/* Returns a Chinese reason when the new row cannot be added. */
+static const char *rule_reject_reason(const pf_rule *rule, int skip_index)
+{
+    if (rule == NULL)
+        return "规则无效";
+    if (rule->local_port == 0)
+        return "本地端口需为 1–65535 的整数";
+    if (rule->kind == PF_RULE_FORWARD) {
+        if (rule->remote_port == 0)
+            return "远程端口需为 1–65535 的整数";
+        for (int i = 0; i < g_config.rule_count; i++) {
+            if (i == skip_index ||
+                g_config.rules[i].kind != PF_RULE_FORWARD)
+                continue;
+            if (g_config.rules[i].remote_port == rule->remote_port)
+                return "该远程端口已有转发规则";
+        }
+    } else if (count_socks_rules() >= 1) {
+        return "只能创建一条 SOCKS5 规则";
+    }
+    if (g_config.rule_count >= PF_CONFIG_MAX_RULES)
+        return "最多支持 64 条规则";
+    return NULL;
+}
+
+static void handle_rule_add(const app_cmd *cmd)
+{
+    rule_backup backup;
+    pf_rule rule = cmd->rule;
+    const char *reason = rule_reject_reason(&rule, -1);
+
+    if (reason != NULL) {
+        pf_log_write(PF_LOG_ERROR, "规则创建被拒绝：%s", reason);
+        g_rules_seq++;
+        return;
+    }
+
+    rules_backup_save(&backup);
+    if (pf_config_add_rule(&g_config, rule.kind, rule.remote_port,
+                           rule.local_port) != 0) {
+        pf_log_write(PF_LOG_ERROR, "规则创建失败：规则表已满");
+        g_rules_seq++;
+        return;
+    }
+    g_rule_bits[g_config.rule_count - 1] = 1;
+
+    if (apply_runtime_rules() != 0) {
+        rules_backup_restore(&backup);
+        apply_runtime_rules();
+        pf_log_write(PF_LOG_ERROR, "规则应用失败，已回滚到修改前的规则");
+        g_rules_seq++;
+        return;
+    }
+
+    save_config();
+    g_rules_seq++;
+    if (rule.kind == PF_RULE_SOCKS)
+        pf_log_write(PF_LOG_INFO, "已创建 SOCKS5 规则：127.0.0.1:%u",
+                     (unsigned)rule.local_port);
+    else
+        pf_log_write(PF_LOG_INFO, "已创建转发规则：远程 %u → 本地 %u",
+                     (unsigned)rule.remote_port, (unsigned)rule.local_port);
+}
+
+static void handle_rule_remove(const app_cmd *cmd)
+{
+    rule_backup backup;
+    int index = cmd->index;
+    pf_rule removed;
+
+    if (index < 0 || index >= g_config.rule_count) {
+        pf_log_write(PF_LOG_ERROR, "删除规则失败：规则不存在");
+        g_rules_seq++;
+        return;
+    }
+    removed = g_config.rules[index];
+    rules_backup_save(&backup);
+
+    if (pf_config_remove_rule(&g_config, index) != 0) {
+        pf_log_write(PF_LOG_ERROR, "删除规则失败：索引无效");
+        g_rules_seq++;
+        return;
+    }
+    memmove(&g_rule_bits[index], &g_rule_bits[index + 1],
+            (size_t)(g_config.rule_count - index) * sizeof(int));
+
+    if (apply_runtime_rules() != 0) {
+        rules_backup_restore(&backup);
+        apply_runtime_rules();
+        pf_log_write(PF_LOG_ERROR, "规则应用失败，删除已回滚");
+        g_rules_seq++;
+        return;
+    }
+
+    save_config();
+    g_rules_seq++;
+    if (removed.kind == PF_RULE_SOCKS)
+        pf_log_write(PF_LOG_INFO, "已删除 SOCKS5 规则：127.0.0.1:%u",
+                     (unsigned)removed.local_port);
+    else
+        pf_log_write(PF_LOG_INFO, "已删除转发规则：远程 %u → 本地 %u",
+                     (unsigned)removed.remote_port,
+                     (unsigned)removed.local_port);
+}
+
+static void handle_rule_restore(const app_cmd *cmd)
+{
+    rule_backup backup;
+    pf_rule rule = cmd->rule;
+    int index = cmd->index;
+    const char *reason;
+
+    if (index < 0 || index > g_config.rule_count) {
+        pf_log_write(PF_LOG_ERROR, "撤销删除失败：插入位置无效");
+        g_rules_seq++;
+        return;
+    }
+    reason = rule_reject_reason(&rule, -1);
+    if (reason != NULL) {
+        pf_log_write(PF_LOG_ERROR, "撤销删除失败：%s", reason);
+        g_rules_seq++;
+        return;
+    }
+
+    rules_backup_save(&backup);
+    if (index < g_config.rule_count) {
+        memmove(&g_config.rules[index + 1], &g_config.rules[index],
+                (size_t)(g_config.rule_count - index) * sizeof(pf_rule));
+        memmove(&g_rule_bits[index + 1], &g_rule_bits[index],
+                (size_t)(g_config.rule_count - index) * sizeof(int));
+    }
+    g_config.rules[index] = rule;
+    g_rule_bits[index] = cmd->enabled ? 1 : 0;
+    g_config.rule_count++;
+
+    if (apply_runtime_rules() != 0) {
+        rules_backup_restore(&backup);
+        apply_runtime_rules();
+        pf_log_write(PF_LOG_ERROR, "规则应用失败，撤销已回滚");
+        g_rules_seq++;
+        return;
+    }
+
+    save_config();
+    g_rules_seq++;
+    pf_log_write(PF_LOG_INFO, "已恢复被删除的规则");
+}
+
+static void handle_rule_enable(const app_cmd *cmd)
+{
+    int index = cmd->index;
+    int enabled = cmd->enabled ? 1 : 0;
+
+    if (g_manager == NULL) {
+        pf_log_write(PF_LOG_WARN, "请先建立 SSH 会话再启停规则");
+        g_rules_seq++;
+        return;
+    }
+    if (index < 0 || index >= g_config.rule_count) {
+        pf_log_write(PF_LOG_ERROR, "启停规则失败：规则不存在");
+        g_rules_seq++;
+        return;
+    }
+    if (g_rule_bits[index] == enabled) {
+        g_rules_seq++;
+        return;
+    }
+
+    g_rule_bits[index] = enabled;
+    if (pf_forward_set_enabled(g_manager, (unsigned)index, enabled) != 0) {
+        g_rule_bits[index] = !enabled;
+        pf_forward_set_enabled(g_manager, (unsigned)index, !enabled);
+        pf_log_write(PF_LOG_ERROR, "规则%s失败：会话当前不可用",
+                     enabled ? "启动" : "停止");
+    } else {
+        pf_log_write(PF_LOG_INFO, "规则已%s（索引 %d）",
+                     enabled ? "启动" : "停止", index);
+    }
+    g_rules_seq++;
+}
+
+static void handle_rule_enable_all(const app_cmd *cmd)
+{
+    rule_backup backup;
+    int enabled = cmd->enabled ? 1 : 0;
+
+    if (g_manager == NULL) {
+        pf_log_write(PF_LOG_WARN, "请先建立 SSH 会话再批量启停规则");
+        g_rules_seq++;
+        return;
+    }
+
+    rules_backup_save(&backup);
+    for (int i = 0; i < g_config.rule_count; i++)
+        g_rule_bits[i] = enabled;
+    if (apply_runtime_rules() != 0) {
+        rules_backup_restore(&backup);
+        apply_runtime_rules();
+        pf_log_write(PF_LOG_ERROR, "批量%s失败：会话当前不可用",
+                     enabled ? "启动" : "停止");
+    } else {
+        pf_log_write(PF_LOG_INFO, "已%s全部规则（%d 条）",
+                     enabled ? "启动" : "停止", g_config.rule_count);
+    }
+    g_rules_seq++;
+}
+
+static void handle_connect(const app_cmd *cmd)
+{
+    pf_ssh_options options;
+    pf_forward_manager *manager = NULL;
+
+    if (g_manager != NULL) {
+        pf_log_write(PF_LOG_WARN, "已有会话，忽略重复的连接请求");
+        return;
+    }
+
+    config_from_creds(&cmd->creds);
+    save_config();
+
+    if (g_config.host[0] == '\0') {
+        set_fatal("服务器地址为空，请输入主机名或 IP");
+        return;
+    }
+    if (g_config.auth_mode == PF_AUTH_PASSWORD) {
+        if (g_config.password == NULL || g_config.password[0] == '\0') {
+            set_fatal("未输入登录密码");
+            return;
+        }
+    } else if (g_config.key_path[0] == L'\0') {
+        set_fatal("未选择私钥文件");
+        return;
+    }
+
+    memset(&options, 0, sizeof(options));
+    copy_string(options.host, sizeof(options.host), g_config.host);
+    options.port = g_config.port;
+    copy_string(options.user, sizeof(options.user), g_config.user);
+    options.password =
+        (g_config.auth_mode == PF_AUTH_PASSWORD) ? g_config.password : NULL;
+    wcscpy(options.key_path, g_config.key_path);
+#ifdef PF_APP_TEST
+    wcscpy(options.known_hosts, g_test_known_hosts);
+#endif
+
+    /* A fresh session starts with every persisted rule enabled. */
+    for (int i = 0; i < g_config.rule_count; i++)
+        g_rule_bits[i] = 1;
+
+    if (pf_forward_start(&manager, &options, g_config.rules,
+                         (unsigned)g_config.rule_count, "0.0.0.0",
+                         g_config.socks_bind) != 0) {
+        set_fatal("无法启动转发会话（规则或本地 SOCKS 端口可能已被占用）");
+        return;
+    }
+
+    g_manager = manager;
+    g_state = PF_APP_CONNECTING;
+    g_detail[0] = '\0';
+    pf_log_write(PF_LOG_INFO, "SSH 会话启动：%s:%u，认证方式=%s，规则 %d 条",
+                 g_config.host, (unsigned)g_config.port,
+                 g_config.auth_mode == PF_AUTH_PASSWORD ? "密码" : "私钥",
+                 g_config.rule_count);
+}
+
+static void handle_disconnect(void)
+{
+    if (g_manager == NULL) {
+        clear_session();
+        return;
+    }
+
+    g_state = PF_APP_STOPPING;
+    pf_log_write(PF_LOG_INFO, "正在断开 SSH 会话…");
+    pf_forward_stop(g_manager);
+    g_manager = NULL;
+    clear_session();
+    pf_log_write(PF_LOG_INFO, "SSH 会话已断开");
+}
+
+/* Session thread. Splits the captured stdout into terminal lines; stdout stays
+   out of the session log, which only records the command and its exit status. */
+static void exec_output_cb(int exit_status, const char *output, void *opaque)
+{
+    char line[400];
+    size_t used = 0;
+    const char *p = output;
+
+    (void)opaque;
+    if (exit_status < 0) {
+        pf_log_write(PF_LOG_WARN, "远程命令执行失败：会话中断或通道错误");
+        term_post(PF_TERM_STATUS, "远程命令执行失败：会话中断或通道错误");
+        return;
+    }
+
+    while (p != NULL && *p != '\0') {
+        char c = *p++;
+
+        if (c == '\r')
+            continue;
+        if (c == '\n' || used == sizeof(line) - 1) {
+            line[used] = '\0';
+            if (used > 0)
+                term_post(PF_TERM_OUT, line);
+            used = 0;
+            if (c == '\n')
+                continue;
+        }
+        line[used++] = c;
+    }
+    if (used > 0) {
+        line[used] = '\0';
+        term_post(PF_TERM_OUT, line);
+    }
+    pf_log_write(PF_LOG_INFO, "命令完成，退出码 %d", exit_status);
+}
+
+static void handle_exec(const app_cmd *cmd)
+{
+    if (cmd->exec_cmd == NULL)
+        return;
+    term_post(PF_TERM_CMD, cmd->exec_cmd);
+    if (g_terminal_ssh == NULL) {
+        pf_log_write(PF_LOG_WARN, "尚未连接，命令未执行");
+        term_post(PF_TERM_STATUS, "尚未连接，命令未执行");
+        return;
+    }
+
+    if (pf_ssh_exec(g_terminal_ssh, cmd->exec_cmd, exec_output_cb, NULL) != 0) {
+        pf_log_write(PF_LOG_WARN, "命令未被接受：会话尚未就绪或请求过多");
+        term_post(PF_TERM_STATUS, "命令未被接受：会话尚未就绪或请求过多");
+    }
+}
+
+static void term_post_raw(const char *bytes, size_t length)
+{
+    pf_term_packet *packet;
+    size_t allocation;
+    if (g_ui_window == NULL || bytes == NULL || length == 0 ||
+        length > 65536 || length > SIZE_MAX - sizeof(*packet))
+        return;
+    allocation = sizeof(*packet) + length;
+    packet = malloc(allocation);
+    if (packet == NULL)
+        return;
+    packet->length = length;
+    packet->generation = (unsigned)InterlockedCompareExchange(&g_terminal_generation, 0, 0);
+    memcpy(packet->bytes, bytes, length);
+    if (!PostMessageW(g_ui_window, PF_WM_APP_TERM_RAW, 0, (LPARAM)packet))
+        free(packet);
+}
+
+static void shell_output_cb(const char *output, size_t length, void *opaque)
+{
+    (void)opaque;
+    term_post_raw(output, length);
+}
+
+static void shell_state_cb(const char *detail, void *opaque)
+{
+    (void)opaque;
+    term_post(PF_TERM_STATUS, detail);
+    InterlockedExchange(&g_terminal_shell_closed, 1);
+}
+
+/* stop joins all callbacks before a generation changes. */
+static void handle_terminal_disconnect(void)
+{
+    if (g_terminal_ssh != NULL) {
+        pf_ssh_stop(g_terminal_ssh);
+        g_terminal_ssh = NULL;
+    }
+    InterlockedIncrement(&g_terminal_generation);
+    g_terminal_state = PF_APP_OFFLINE;
+    g_terminal_ready = 0;
+    g_terminal_shell_requested = 0;
+    InterlockedExchange(&g_terminal_shell_closed, 0);
+    copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端已断开");
+}
+
+static void handle_terminal_connect(const app_cmd *cmd)
+{
+    const pf_app_credentials *c = &cmd->creds;
+    pf_ssh_options options = {0};
+    if (g_terminal_ssh != NULL) return;
+    InterlockedIncrement(&g_terminal_generation);
+    g_terminal_state = PF_APP_FATAL;
+    if (!c->host[0]) {
+        copy_string(g_terminal_detail, sizeof(g_terminal_detail), "请输入终端服务器地址");
+        return;
+    }
+    if ((c->auth_mode == PF_AUTH_PASSWORD && (!c->password || !c->password[0])) ||
+        (c->auth_mode == PF_AUTH_KEY && !c->key_path[0])) {
+        copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端登录密码或私钥为空");
+        return;
+    }
+    copy_string(options.host, sizeof(options.host), c->host);
+    options.port = c->port ? c->port : 22;
+    copy_string(options.user, sizeof(options.user), c->user[0] ? c->user : "root");
+    options.password = c->auth_mode == PF_AUTH_PASSWORD ? c->password : NULL;
+    wcscpy(options.key_path, c->key_path);
+#ifdef PF_APP_TEST
+    wcscpy(options.known_hosts, g_test_known_hosts);
+#endif
+    if (pf_ssh_start(&g_terminal_ssh, &options, NULL, NULL) != 0) {
+        copy_string(g_terminal_detail, sizeof(g_terminal_detail), "无法启动独立终端 SSH 会话");
+        return;
+    }
+    g_terminal_state = PF_APP_CONNECTING;
+    g_terminal_shell_requested = 0;
+    g_terminal_ready = 0;
+    InterlockedExchange(&g_terminal_shell_closed, 0);
+    copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端 SSH 连接中…");
+}
+
+static void sample_terminal(void)
+{
+    pf_ssh_state state;
+    if (g_terminal_ssh == NULL) return;
+    state = pf_ssh_get_state(g_terminal_ssh, g_terminal_detail, sizeof(g_terminal_detail));
+    g_terminal_ready = 0;
+    switch (state) {
+    case PF_SSH_READY:
+        g_terminal_state = PF_APP_ONLINE;
+        if (!g_terminal_shell_requested) {
+            pf_ssh_shell_resize(g_terminal_ssh, g_terminal_cols, g_terminal_rows);
+            if (pf_ssh_shell_start(g_terminal_ssh, shell_output_cb, NULL, shell_state_cb) == 0)
+                g_terminal_shell_requested = 1;
+        }
+        g_terminal_ready = pf_ssh_shell_is_started(g_terminal_ssh);
+        if (InterlockedCompareExchange(&g_terminal_shell_closed, 0, 0)) {
+            handle_terminal_disconnect();
+            g_terminal_state = PF_APP_FATAL;
+            copy_string(g_terminal_detail, sizeof(g_terminal_detail), "远端 shell 已结束，请重新连接终端");
+        } else if (!g_terminal_ready) {
+            copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端 shell 启动中…");
+        }
+        break;
+    case PF_SSH_FATAL: g_terminal_state = PF_APP_FATAL; break;
+    case PF_SSH_RETRYING:
+        g_terminal_state = PF_APP_RETRYING;
+        g_terminal_shell_requested = 0;
+        InterlockedExchange(&g_terminal_shell_closed, 0);
+        break;
+    case PF_SSH_STOPPED: g_terminal_state = PF_APP_OFFLINE; break;
+    default: g_terminal_state = PF_APP_CONNECTING; break;
+    }
+}
+
+static void handle_command(app_cmd *cmd)
+{
+    switch (cmd->kind) {
+    case APP_CMD_CONNECT:
+        handle_connect(cmd);
+        break;
+    case APP_CMD_DISCONNECT:
+        handle_disconnect();
+        break;
+    case APP_CMD_TERMINAL_CONNECT:
+        handle_terminal_connect(cmd);
+        break;
+    case APP_CMD_TERMINAL_DISCONNECT:
+        handle_terminal_disconnect();
+        break;
+    case APP_CMD_SFTP_CONNECT: {
+        pf_ssh_options o = {0};
+        const pf_app_credentials *c = &cmd->creds;
+        pf_sftp_disconnect();
+        copy_string(o.host, sizeof(o.host), c->host);
+        o.port = c->port ? c->port : 22;
+        copy_string(o.user, sizeof(o.user), c->user[0] ? c->user : "root");
+        o.password = c->auth_mode == PF_AUTH_PASSWORD ? c->password : NULL;
+        wcscpy(o.key_path, c->key_path);
+#ifdef PF_APP_TEST
+        wcscpy(o.known_hosts, g_test_known_hosts);
+#endif
+        pf_sftp_connect(&o);
+        break;
+    }
+    case APP_CMD_SFTP_DISCONNECT:
+        pf_sftp_disconnect();
+        break;
+    case APP_CMD_SAVE:
+        config_from_creds(&cmd->creds);
+        save_config();
+        break;
+    case APP_CMD_RULE_ADD:
+        handle_rule_add(cmd);
+        break;
+    case APP_CMD_RULE_REMOVE:
+        handle_rule_remove(cmd);
+        break;
+    case APP_CMD_RULE_RESTORE:
+        handle_rule_restore(cmd);
+        break;
+    case APP_CMD_RULE_ENABLE:
+        handle_rule_enable(cmd);
+        break;
+    case APP_CMD_RULE_ENABLE_ALL:
+        handle_rule_enable_all(cmd);
+        break;
+    case APP_CMD_EXEC:
+        handle_exec(cmd);
+        break;
+    case APP_CMD_SHELL_START:
+        break; /* independent terminal opens its shell after authentication */
+    case APP_CMD_SHELL_WRITE:
+        if (cmd->generation != (unsigned)g_terminal_generation) break;
+        if (g_terminal_ssh == NULL || !g_terminal_ready ||
+            pf_ssh_shell_write(g_terminal_ssh, cmd->shell_input, cmd->shell_length) != 0)
+            term_post(PF_TERM_STATUS, "SSH shell 输入未发送");
+        break;
+    case APP_CMD_SHELL_INTERRUPT:
+        if (g_terminal_ssh != NULL && cmd->generation == (unsigned)g_terminal_generation)
+            pf_ssh_shell_interrupt(g_terminal_ssh);
+        break;
+    case APP_CMD_SHELL_RESIZE:
+        g_terminal_cols = cmd->cols;
+        g_terminal_rows = cmd->rows;
+        if (g_terminal_ssh != NULL)
+            pf_ssh_shell_resize(g_terminal_ssh, cmd->cols, cmd->rows);
+        break;
+    }
+    cmd_clear(cmd);
+}
+
+/* Control thread only. Refreshes the cached session state and counters. */
+static void sample_session(void)
+{
+    int enabled = 0;
+    int bound = 0;
+    unsigned active = 0;
+    unsigned long long to_remote = 0;
+    unsigned long long to_local = 0;
+    char detail[512] = "";
+
+    memset(g_rows, 0, sizeof(g_rows));
+    for (int i = 0; i < g_config.rule_count; i++) {
+        g_rows[i].rule = g_config.rules[i];
+        g_rows[i].enabled = g_rule_bits[i] != 0;
+    }
+
+    if (g_manager == NULL) {
+        g_rule_enabled = 0;
+        g_rule_bound = 0;
+        g_active = 0;
+        g_to_remote = 0;
+        g_to_local = 0;
+        return;
+    }
+
+    g_ssh_state = pf_forward_state(g_manager, detail, sizeof(detail));
+    pf_forward_get_info(g_manager, &g_info);
+    copy_string(g_detail, sizeof(g_detail), detail);
+
+    if (g_state != PF_APP_STOPPING) {
+        switch (g_ssh_state) {
+        case PF_SSH_READY:
+            g_state = PF_APP_ONLINE;
+            break;
+        case PF_SSH_RETRYING:
+            g_state = PF_APP_RETRYING;
+            break;
+        case PF_SSH_FATAL:
+            g_state = PF_APP_FATAL;
+            break;
+        case PF_SSH_STOPPED:
+            g_state = PF_APP_OFFLINE;
+            break;
+        default:
+            g_state = PF_APP_CONNECTING;
+            break;
+        }
+    }
+
+    for (int i = 0; i < g_config.rule_count; i++) {
+        pf_forward_rule_status status;
+        pf_app_rule *row = &g_rows[i];
+
+        if (pf_forward_get_rule(g_manager, (unsigned)i, &status) != 0)
+            continue;
+        row->enabled = status.enabled;
+        row->bound_port = status.bound_port;
+        row->active = status.active;
+        row->total = status.total;
+        row->to_remote = status.to_remote;
+        row->to_local = status.to_local;
+        if (status.enabled)
+            enabled++;
+        if (status.bound_port != 0)
+            bound++;
+        active += status.active;
+        to_remote += status.to_remote;
+        to_local += status.to_local;
+    }
+
+    g_rule_enabled = enabled;
+    g_rule_bound = bound;
+    g_active = active;
+    g_to_remote = to_remote;
+    g_to_local = to_local;
+}
+
+/* Control thread only. Publishes a complete consistent snapshot. */
+static void publish_snapshot(void)
+{
+    pf_app_snapshot snap;
+
+    memset(&snap, 0, sizeof(snap));
+    snap.terminal_state = g_terminal_state;
+    snap.terminal_ready = g_terminal_ready;
+    snap.terminal_generation = (unsigned)g_terminal_generation;
+    copy_string(snap.terminal_detail, sizeof(snap.terminal_detail), g_terminal_detail);
+    snap.state = g_state;
+    snap.ssh_state = (int)g_ssh_state;
+    copy_string(snap.detail, sizeof(snap.detail), g_detail);
+    copy_string(snap.hostkey_fp, sizeof(snap.hostkey_fp), g_info.hostkey_fp);
+    copy_string(snap.auth, sizeof(snap.auth), g_info.auth);
+    copy_string(snap.kex, sizeof(snap.kex), g_info.kex);
+    copy_string(snap.cipher, sizeof(snap.cipher), g_info.cipher);
+    copy_string(snap.mac, sizeof(snap.mac), g_info.mac);
+    snap.connected_ms = g_info.connected_ms;
+    snap.rule_total = g_config.rule_count;
+    snap.rule_enabled = g_rule_enabled;
+    snap.rule_bound = g_rule_bound;
+    snap.active = g_active;
+    snap.to_remote = g_to_remote;
+    snap.to_local = g_to_local;
+    memcpy(snap.rules, g_rows, sizeof(snap.rules));
+    snap.rules_seq = g_rules_seq;
+    snap.socks_bind_nonloopback =
+        g_config.socks_bind[0] != '\0' &&
+        strcmp(g_config.socks_bind, "127.0.0.1") != 0 &&
+        strcmp(g_config.socks_bind, "localhost") != 0;
+    copy_string(snap.host, sizeof(snap.host), g_config.host);
+    snap.port = g_config.port;
+    copy_string(snap.user, sizeof(snap.user), g_config.user);
+    wcscpy(snap.key_path, g_config.key_path);
+    snap.auth_mode = g_config.auth_mode;
+    snap.start_minimized = g_config.start_minimized;
+    snap.autostart = g_config.autostart;
+    snap.auto_reconnect = g_config.auto_reconnect;
+    snap.theme = g_config.theme;
+    wcsncpy(snap.terminal_font, g_config.terminal_font, LF_FACESIZE - 1);
+    snap.terminal_font[LF_FACESIZE - 1] = L'\0';
+    snap.terminal_font_px = g_config.terminal_font_px;
+    snap.terminal_highlight = g_config.terminal_highlight;
+    snap.terminal_scheme = g_config.terminal_scheme;
+    snap.legacy_migrated = g_legacy_migrated;
+    snap.password_lost = g_password_lost;
+
+    EnterCriticalSection(&g_lock);
+    g_snap = snap;
+    LeaveCriticalSection(&g_lock);
+}
+
+static unsigned __stdcall control_thread(void *arg)
+{
+    (void)arg;
+
+    for (;;) {
+        app_cmd cmd;
+        int have;
+
+        EnterCriticalSection(&g_lock);
+        /* Wait once, so a timeout still falls through to sampling below. */
+        if (!g_stop && g_qcount == 0)
+            SleepConditionVariableCS(&g_cv, &g_lock, 100);
+        if (g_stop && g_qcount == 0) {
+            LeaveCriticalSection(&g_lock);
+            break;
+        }
+        if (g_qcount > 0) {
+            cmd = g_queue[g_qhead];
+            g_qhead = (g_qhead + 1) % PF_APP_QUEUE;
+            g_qcount--;
+            have = 1;
+        } else {
+            have = 0;
+        }
+        LeaveCriticalSection(&g_lock);
+
+        if (have)
+            handle_command(&cmd);
+
+        sample_terminal();
+        sample_session();
+        publish_snapshot();
+    }
+
+    if (g_manager != NULL) {
+        pf_forward_stop(g_manager);
+        g_manager = NULL;
+    }
+    handle_terminal_disconnect();
+    pf_sftp_disconnect();
+    save_config();
+    clear_session();
+    sample_session();
+    publish_snapshot();
+    pf_log_write(PF_LOG_INFO, "控制线程已退出");
+    return 0;
+}
+
+#ifdef PF_APP_TEST
+/* No configuration, credentials or logs are read from the application folder. */
+int pf_app_init_test(HWND window, const wchar_t *known_hosts)
+{
+    unsigned thread_id;
+    if (!known_hosts || !known_hosts[0]) return -1;
+    wcscpy(g_test_known_hosts, known_hosts);
+    pf_sftp_initialize();
+    g_ui_window = window;
+    pf_config_init(&g_config);
+    InitializeCriticalSection(&g_lock);
+    InitializeConditionVariable(&g_cv);
+    publish_snapshot();
+    g_thread = (HANDLE)_beginthreadex(NULL, 0, control_thread, NULL, 0, &thread_id);
+    return g_thread ? 0 : -1;
+}
+#endif
+
+int pf_app_init(HWND window)
+{
+    wchar_t path[1024];
+    unsigned thread_id = 0;
+    int path_ok;
+
+    pf_sftp_initialize();
+    pf_log_set_level(PF_LOG_INFO);
+    pf_log_set_sink(app_log_sink, window);
+    g_ui_window = window;
+
+    if (pf_log_open_default() != 0)
+        pf_log_write(PF_LOG_WARN, "无法打开 portfwd.log，日志仅显示在界面");
+
+    pf_config_init(&g_config);
+    path[0] = L'\0';
+    path_ok = pf_config_default_path(path, 1024) == 0;
+    if (!path_ok || pf_config_load(&g_config, path) != 0) {
+        pf_log_write(PF_LOG_WARN, "无法加载 cfg.ini，使用默认配置");
+    }
+
+    g_legacy_migrated = g_config.loaded_from_legacy;
+    g_password_lost = g_config.password_lost;
+    if (g_config.loaded_from_legacy)
+        pf_log_write(PF_LOG_WARN, "检测到旧版 cfg.ini，正在迁移为 ConfigVersion=2");
+    if (g_config.password_lost)
+        pf_log_write(PF_LOG_WARN,
+                     "旧配置中的密码无法用 DPAPI 解密，请在界面重新输入");
+
+    if (path_ok &&
+        (g_config.loaded_from_legacy || g_config.password_needs_save)) {
+        if (pf_config_save(&g_config, path) == 0) {
+            pf_log_write(PF_LOG_INFO,
+                         "旧版配置已迁移：密码改为 DPAPI 加密，ConfigVersion=2");
+            g_config.loaded_from_legacy = 0;
+            g_config.password_needs_save = 0;
+        } else {
+            pf_log_write(PF_LOG_WARN, "旧版配置迁移写入失败");
+        }
+    }
+
+    InitializeCriticalSection(&g_lock);
+    InitializeConditionVariable(&g_cv);
+    memset(&g_snap, 0, sizeof(g_snap));
+    set_password_view(g_config.password);
+    publish_snapshot();
+
+    g_thread = (HANDLE)_beginthreadex(NULL, 0, control_thread, NULL, 0,
+                                      &thread_id);
+    if (g_thread == NULL) {
+        pf_log_write(PF_LOG_ERROR, "无法启动控制线程");
+        return -1;
+    }
+
+    pf_log_write(PF_LOG_INFO, "界面初始化完成");
+    pf_log_write(PF_LOG_INFO, "日志文件：portfwd.log（与 exe 同目录）");
+    return 0;
+}
+
+void pf_app_shutdown(void)
+{
+    int have_lock = (g_thread != NULL);
+
+    pf_log_write(PF_LOG_INFO, "界面关闭");
+
+    if (have_lock) {
+        EnterCriticalSection(&g_lock);
+        g_stop = 1;
+        WakeAllConditionVariable(&g_cv);
+        LeaveCriticalSection(&g_lock);
+
+        WaitForSingleObject(g_thread, INFINITE);
+        CloseHandle(g_thread);
+        g_thread = NULL;
+    }
+
+    if (g_password_view != NULL) {
+        SecureZeroMemory(g_password_view, strlen(g_password_view));
+        free(g_password_view);
+        g_password_view = NULL;
+    }
+    if (have_lock)
+        DeleteCriticalSection(&g_lock);
+
+    pf_sftp_destroy();
+    g_ui_window = NULL;
+    pf_log_set_sink(NULL, NULL);
+    pf_log_close();
+}
+
+void pf_app_get_snapshot(pf_app_snapshot *out)
+{
+    if (out == NULL)
+        return;
+    EnterCriticalSection(&g_lock);
+    *out = g_snap;
+    LeaveCriticalSection(&g_lock);
+}
+
+int pf_app_get_password(wchar_t *dst, size_t dst_cch)
+{
+    int rc = 1;
+
+    if (dst == NULL || dst_cch == 0)
+        return -1;
+    dst[0] = L'\0';
+
+    EnterCriticalSection(&g_lock);
+    if (g_password_view != NULL && g_password_view[0] != '\0') {
+        rc = pf_utf8_to_wide(g_password_view, dst, dst_cch);
+        if (rc != 0) {
+            dst[0] = L'\0';
+            rc = -1;
+        } else {
+            rc = 0;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return rc;
+}
+
+int pf_app_connect(const pf_app_credentials *creds)
+{
+    app_cmd cmd;
+
+    if (creds == NULL)
+        return -1;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_CONNECT;
+    cmd.creds = *creds;
+    if (creds->password != NULL && creds->password[0] != '\0') {
+        cmd.password = pf_utf8_dup(creds->password);
+        if (cmd.password == NULL)
+            return -1;
+    }
+    cmd.creds.password = cmd.password;
+
+    if (queue_push(&cmd) != 0) {
+        cmd_clear(&cmd);
+        return -1;
+    }
+    return 0;
+}
+
+static int independent_connect(const pf_app_credentials *creds, app_cmd_kind kind)
+{
+    app_cmd cmd = {0};
+    if (creds == NULL) return -1;
+    cmd.kind = kind;
+    cmd.creds = *creds;
+    if (creds->password && creds->password[0]) {
+        cmd.password = pf_utf8_dup(creds->password);
+        if (!cmd.password) return -1;
+    }
+    cmd.creds.password = cmd.password;
+    if (queue_push(&cmd) != 0) {
+        cmd_clear(&cmd);
+        return -1;
+    }
+    return 0;
+}
+
+int pf_app_terminal_connect(const pf_app_credentials *c) { return independent_connect(c, APP_CMD_TERMINAL_CONNECT); }
+int pf_app_sftp_connect(const pf_app_credentials *c) { return independent_connect(c, APP_CMD_SFTP_CONNECT); }
+int pf_app_sftp_disconnect(void) { app_cmd cmd = {0}; cmd.kind = APP_CMD_SFTP_DISCONNECT; pf_sftp_cancel(); return queue_push(&cmd); }
+
+int pf_app_terminal_disconnect(void)
+{
+    app_cmd cmd = {0};
+    cmd.kind = APP_CMD_TERMINAL_DISCONNECT;
+    return queue_push(&cmd);
+}
+
+void pf_app_disconnect(void)
+{
+    app_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_DISCONNECT;
+    if (queue_push(&cmd) != 0)
+        cmd_clear(&cmd);
+}
+
+int pf_app_save_config(const pf_app_credentials *creds)
+{
+    app_cmd cmd;
+
+    if (creds == NULL)
+        return -1;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_SAVE;
+    cmd.creds = *creds;
+    if (creds->password != NULL && creds->password[0] != '\0') {
+        cmd.password = pf_utf8_dup(creds->password);
+        if (cmd.password == NULL)
+            return -1;
+    }
+    cmd.creds.password = cmd.password;
+
+    if (queue_push(&cmd) != 0) {
+        cmd_clear(&cmd);
+        return -1;
+    }
+    return 0;
+}
+
+int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
+                    unsigned short local_port)
+{
+    app_cmd cmd;
+
+    if (kind != PF_RULE_FORWARD && kind != PF_RULE_SOCKS)
+        return -1;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_ADD;
+    cmd.rule.kind = kind;
+    cmd.rule.remote_port = (kind == PF_RULE_FORWARD) ? remote_port : 0;
+    cmd.rule.local_port = local_port;
+    if (queue_push(&cmd) != 0)
+        return -1;
+    return 0;
+}
+
+int pf_app_remove_rule(int index)
+{
+    app_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_REMOVE;
+    cmd.index = index;
+    if (queue_push(&cmd) != 0)
+        return -1;
+    return 0;
+}
+
+int pf_app_restore_rule(int index, const pf_rule *rule, int enabled)
+{
+    app_cmd cmd;
+
+    if (rule == NULL)
+        return -1;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_RESTORE;
+    cmd.index = index;
+    cmd.rule = *rule;
+    cmd.enabled = enabled ? 1 : 0;
+    if (queue_push(&cmd) != 0)
+        return -1;
+    return 0;
+}
+
+int pf_app_set_rule_enabled(int index, int enabled)
+{
+    app_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_ENABLE;
+    cmd.index = index;
+    cmd.enabled = enabled ? 1 : 0;
+    if (queue_push(&cmd) != 0)
+        return -1;
+    return 0;
+}
+
+int pf_app_set_all_rules(int enabled)
+{
+    app_cmd cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_ENABLE_ALL;
+    cmd.enabled = enabled ? 1 : 0;
+    if (queue_push(&cmd) != 0)
+        return -1;
+    return 0;
+}
+
+int pf_app_shell_start(void)
+{
+    app_cmd cmd = {0};
+    cmd.kind = APP_CMD_SHELL_START;
+    return queue_push(&cmd);
+}
+
+int pf_app_shell_write(const char *input, size_t length)
+{
+    app_cmd cmd = {0};
+    if (input == NULL || length == 0 || length > PF_APP_SHELL_INPUT_MAX)
+        return -1;
+    cmd.kind = APP_CMD_SHELL_WRITE;
+    cmd.generation = (unsigned)InterlockedCompareExchange(&g_terminal_generation, 0, 0);
+    cmd.shell_length = length;
+    cmd.shell_input = malloc(length + 1);
+    if (cmd.shell_input == NULL)
+        return -1;
+    memcpy(cmd.shell_input, input, length);
+    cmd.shell_input[length] = '\0';
+    if (queue_push(&cmd) != 0) {
+        cmd_clear(&cmd);
+        return -1;
+    }
+    return 0;
+}
+
+int pf_app_shell_resize(unsigned cols, unsigned rows)
+{
+    app_cmd cmd = {0};
+    if (cols == 0 || rows == 0 || cols > 1000 || rows > 1000)
+        return -1;
+    cmd.kind = APP_CMD_SHELL_RESIZE;
+    cmd.cols = cols;
+    cmd.rows = rows;
+    return queue_push(&cmd);
+}
+
+int pf_app_shell_interrupt(void)
+{
+    app_cmd cmd = {0};
+    cmd.kind = APP_CMD_SHELL_INTERRUPT;
+    cmd.generation = (unsigned)InterlockedCompareExchange(&g_terminal_generation, 0, 0);
+    return queue_push(&cmd);
+}
+
+int pf_app_exec(const char *command)
+{
+    app_cmd cmd;
+
+    if (command == NULL || command[0] == '\0')
+        return -1;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_EXEC;
+    cmd.exec_cmd = pf_utf8_dup(command);
+    if (cmd.exec_cmd == NULL)
+        return -1;
+    if (queue_push(&cmd) != 0) {
+        cmd_clear(&cmd);
+        return -1;
+    }
+    return 0;
+}
