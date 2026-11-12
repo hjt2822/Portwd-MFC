@@ -77,6 +77,15 @@ static int transfer(sftp_session s,HANDLE stop,int upload,const char *remote,con
         if (stopped(stop)) goto end;
         /* EXCL prevents a new remote file from being overwritten without consent. */
         file=sftp_open(s,remote,O_WRONLY|O_CREAT|(attr ? O_TRUNC : O_EXCL),0600);
+        if (!file) goto end;
+        if (!attr) {
+            /* Raw SFTP permissions avoid Windows mode_t/CRT bit translation.
+               Only new files get the default; overwrites retain their mode. */
+            struct sftp_attributes_struct permissions={0};
+            permissions.flags=SSH_FILEXFER_ATTR_PERMISSIONS;
+            permissions.permissions=0644;
+            if (sftp_setstat(s,remote,&permissions)!=SSH_OK) goto end;
+        }
     } else {
         attr=sftp_stat(s,remote);
         if (!attr || attr->type!=SSH_FILEXFER_TYPE_REGULAR) goto end;

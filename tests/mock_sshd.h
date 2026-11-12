@@ -33,4 +33,11 @@ int pf_mock_sshd_shell_pty(pf_mock_sshd *s, unsigned *cols, unsigned *rows);
 void pf_mock_sshd_sftp_pause_reads(pf_mock_sshd *s, int pause);
 int pf_mock_sshd_sftp_read_paused(pf_mock_sshd *s);
 
+/* Actual permission fields received over the SFTP wire. */
+typedef struct pf_mock_sftp_modes {
+    volatile long open_mode, new_mode, existing_mode, setstat_count;
+    volatile long write_before_setstat;
+} pf_mock_sftp_modes;
+void pf_mock_sshd_sftp_modes(pf_mock_sshd *s, pf_mock_sftp_modes *out);
+
 #endif /* PF_MOCK_SSHD_H */

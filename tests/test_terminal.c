@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
@@ -35,6 +36,28 @@ int main(void)
     pf_terminal *terminal = pf_terminal_create(3, 8, capture_output, &output);
     pf_terminal_info info;
     CHECK(terminal != NULL);
+    {
+        char packet[2048];
+        size_t length;
+        CHECK(pf_terminal_build_paste(terminal, "hello\rworld", 11,
+                                     packet, sizeof(packet), &length) == 0);
+        CHECK(length == 11 && !memcmp(packet, "hello\rworld", 11));
+        CHECK(output.length == 0);
+        pf_terminal_feed(terminal, "\x1b[?2004h", 8);
+        CHECK(pf_terminal_build_paste(terminal, "x", 1, packet, sizeof(packet), &length) == 0);
+        CHECK(length == 13 && !memcmp(packet, "\x1b[200~x\x1b[201~", 13));
+        CHECK(output.length == 0);
+        CHECK(pf_terminal_build_paste(terminal, "x", 1, packet, 12, &length) == -1);
+        CHECK(length == 0 && output.length == 0);
+        char boundary[2048];
+        memset(boundary, 'p', sizeof(boundary));
+        CHECK(pf_terminal_build_paste(terminal, boundary, 2036, packet, sizeof(packet), &length) == 0);
+        CHECK(length == 2048);
+        CHECK(pf_terminal_build_paste(terminal, boundary, 2037, packet, sizeof(packet), &length) == -1);
+        pf_terminal_feed(terminal, "\x1b[?2004l", 8);
+        CHECK(pf_terminal_build_paste(terminal, boundary, 2048, packet, sizeof(packet), &length) == 0);
+        CHECK(length == 2048 && output.length == 0);
+    }
     pf_terminal_feed(terminal, "ab", 2);
     pf_terminal_feed(terminal, "\xe2\x82\xac\x1b[31mR\x1b[0m",
                      strlen("\xe2\x82\xac\x1b[31mR\x1b[0m"));
@@ -98,6 +121,29 @@ int main(void)
     pf_terminal_key(terminal, VTERM_KEY_UP, VTERM_MOD_NONE);
     CHECK(memcmp(output.bytes, "\x1b[1;2A", 6) == 0 ||
           memcmp(output.bytes, "\x1b[A", 3) == 0);
+    pf_terminal_destroy(terminal);
+    terminal = pf_terminal_create(2, 12, NULL, NULL);
+    CHECK(terminal != NULL);
+    {
+        const char *sample = "Ae\xcc\x81\xe4\xb8\xad\xf0\x9f\x98\x80";
+        pf_terminal_feed(terminal, sample, strlen(sample));
+        char *copy = pf_terminal_copy_range(terminal, 0, 0, 0, 5);
+        CHECK(copy && !strcmp(copy, sample));
+        free(copy);
+        copy = pf_terminal_copy_range(terminal, 0, 3, 0, 3);
+        CHECK(copy && !strcmp(copy, "\xe4\xb8\xad"));
+        free(copy);
+        copy = pf_terminal_copy_range(terminal, 0, 5, 0, 1);
+        CHECK(copy && !strcmp(copy, sample + 1));
+        free(copy);
+        pf_terminal_feed(terminal, "\r\nnext\r\nlast", 12);
+        copy = pf_terminal_copy_range(terminal, 0, 0, 0, 5);
+        CHECK(copy && !strcmp(copy, sample));
+        free(copy);
+        copy = pf_terminal_copy_range(terminal, 1, 0, 2, 3);
+        CHECK(copy && !strcmp(copy, "next        \r\nlast"));
+        free(copy);
+    }
     pf_terminal_destroy(terminal);
     terminal = pf_terminal_create(3, 80, NULL, NULL);
     CHECK(terminal != NULL);

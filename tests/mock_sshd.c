@@ -54,6 +54,7 @@ struct pf_mock_sshd {
     volatile LONG shell_rows;
     volatile LONG sftp_pause_read;
     volatile LONG sftp_read_paused;
+    pf_mock_sftp_modes sftp_modes;
     struct listen_forward forwards[8];
     unsigned forward_count;
     struct relay_conn relays[16];
@@ -505,7 +506,7 @@ static void handle_client(pf_mock_sshd *s, socket_t fd)
             ssh_message_channel_request_reply_success(msg);
             ssh_message_free(msg);
             mock_sftp(session, ch, &s->stopping,
-                      &s->sftp_pause_read, &s->sftp_read_paused);
+                      &s->sftp_pause_read, &s->sftp_read_paused, &s->sftp_modes);
             break;
         } else if (authed && ssh_message_type(msg) == SSH_REQUEST_CHANNEL &&
                    ssh_message_subtype(msg) == SSH_CHANNEL_REQUEST_EXEC) {
@@ -717,6 +718,15 @@ int pf_mock_sshd_sftp_read_paused(pf_mock_sshd *s)
 {
     return s != NULL &&
         InterlockedCompareExchange(&s->sftp_read_paused, 0, 0) != 0;
+}
+
+void pf_mock_sshd_sftp_modes(pf_mock_sshd *s, pf_mock_sftp_modes *out)
+{
+    out->open_mode=InterlockedCompareExchange(&s->sftp_modes.open_mode,0,0);
+    out->new_mode=InterlockedCompareExchange(&s->sftp_modes.new_mode,0,0);
+    out->existing_mode=InterlockedCompareExchange(&s->sftp_modes.existing_mode,0,0);
+    out->setstat_count=InterlockedCompareExchange(&s->sftp_modes.setstat_count,0,0);
+    out->write_before_setstat=InterlockedCompareExchange(&s->sftp_modes.write_before_setstat,0,0);
 }
 
 int pf_mock_sshd_connections(pf_mock_sshd *s)

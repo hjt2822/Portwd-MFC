@@ -139,6 +139,10 @@ static int g_term_cursor_on;
 static WCHAR g_term_high_surrogate;
 static int g_term_scroll;
 static int g_term_visible;
+static int g_term_selecting, g_term_selected;
+static int g_term_anchor_row, g_term_anchor_col, g_term_end_row, g_term_end_col;
+static RECT g_term_view_rect;
+static int g_term_cell_w = 8, g_term_cell_h = 18;
 static unsigned g_term_cols;
 static unsigned g_term_rows;
 static int g_term_font_px = 12;
@@ -1226,6 +1230,127 @@ static void ui_terminal_ensure(void)
         g_terminal = pf_terminal_create(g_term_rows ? (int)g_term_rows : 24,
                                         g_term_cols ? (int)g_term_cols : 80,
                                         ui_terminal_output, NULL);
+}
+
+static void ui_terminal_follow_input(void);
+
+static void ui_terminal_clear_selection(void)
+{
+    g_term_selecting = g_term_selected = 0;
+    if (GetCapture() == g_window && !g_field_drag && g_pressed == HIT_NONE)
+        ReleaseCapture();
+}
+
+static int ui_terminal_view_start(const pf_terminal_info *info)
+{
+    int history = pf_terminal_scrollback_count(g_terminal);
+    int scroll = info->alternate_screen ? 0 : g_term_scroll;
+    if (scroll > history) scroll = history;
+    int start = history + info->rows - g_term_visible - scroll;
+    return start > 0 ? start : 0;
+}
+
+static void ui_terminal_selection_point(int x, int y, int *row, int *col)
+{
+    pf_terminal_info info;
+    if (pf_terminal_get_info(g_terminal, &info) != 0) return;
+    int r = (y - g_term_view_rect.top) / g_term_cell_h;
+    int c = (x - g_term_view_rect.left) / g_term_cell_w;
+    if (r < 0) r = 0;
+    if (r >= g_term_visible) r = g_term_visible - 1;
+    if (c < 0) c = 0;
+    if (c >= info.cols) c = info.cols - 1;
+    r += ui_terminal_view_start(&info);
+    int last = pf_terminal_scrollback_count(g_terminal) + info.rows - 1;
+    *row = r > last ? last : r;
+    *col = c;
+}
+
+static int ui_terminal_cell_selected(int row, int col)
+{
+    int a = g_term_anchor_row * 300 + g_term_anchor_col;
+    int b = g_term_end_row * 300 + g_term_end_col;
+    int p = row * 300 + col;
+    return g_term_selected && p >= (a < b ? a : b) && p <= (a > b ? a : b);
+}
+
+static int ui_terminal_copy_selected(void)
+{
+    if (!g_term_selected) { MessageBeep(MB_ICONINFORMATION); return -1; }
+    char *utf8 = pf_terminal_copy_range(g_terminal, g_term_anchor_row,
+        g_term_anchor_col, g_term_end_row, g_term_end_col);
+    if (!utf8) return -1;
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    HGLOBAL memory = count ? GlobalAlloc(GMEM_MOVEABLE, (size_t)count * sizeof(wchar_t)) : NULL;
+    int rc = -1;
+    if (memory) {
+        wchar_t *wide = GlobalLock(memory);
+        if (wide) {
+            MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, count);
+            GlobalUnlock(memory);
+            if (OpenClipboard(g_window)) {
+                if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, memory)) {
+                    memory = NULL;
+                    rc = 0;
+                }
+                CloseClipboard();
+            }
+        }
+        if (memory) GlobalFree(memory);
+    }
+    SecureZeroMemory(utf8, strlen(utf8));
+    free(utf8);
+    if (rc != 0) MessageBeep(MB_ICONWARNING);
+    return rc;
+}
+
+static void ui_terminal_paste_clipboard(void)
+{
+    HANDLE handle;
+    const wchar_t *text;
+    size_t length = 0, count = 0, packet_length = 0;
+    wchar_t normalized[PF_APP_SHELL_INPUT_MAX + 1];
+    char utf8[PF_APP_SHELL_INPUT_MAX], packet[PF_APP_SHELL_INPUT_MAX];
+    const wchar_t *error = NULL;
+    if (!g_terminal || !g_snap.terminal_ready || !OpenClipboard(g_window)) return;
+    handle = GetClipboardData(CF_UNICODETEXT);
+    text = handle ? GlobalLock(handle) : NULL;
+    if (!text) { CloseClipboard(); return; }
+    size_t available = GlobalSize(handle) / sizeof(wchar_t);
+    while (length < available && length <= PF_APP_SHELL_INPUT_MAX && text[length]) length++;
+    if (length >= available || length > PF_APP_SHELL_INPUT_MAX) {
+        error = L"粘贴内容过长或格式无效。单次最多 2048 个 UTF-8 字节（包括括号粘贴标记），请分段粘贴。";
+    } else {
+        for (size_t i = 0; i < length; i++) {
+            wchar_t ch = text[i];
+            if (ch == 13) {
+                if (i + 1 < length && text[i + 1] == 10) i++;
+            } else if (ch == 10) ch = 13;
+            if (ch >= 0x20 || ch == 13 || ch == 9) normalized[count++] = ch;
+        }
+        if (count) {
+            int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                normalized, (int)count, utf8, sizeof(utf8), NULL, NULL);
+            if (bytes <= 0 || pf_terminal_build_paste(g_terminal, utf8,
+                (size_t)bytes, packet, sizeof(packet), &packet_length) != 0)
+                error = L"粘贴内容超出单次 2048 字节限制（包括括号粘贴标记），或包含无效 Unicode。请分段粘贴。";
+        }
+    }
+    GlobalUnlock(handle);
+    CloseClipboard();
+    if (!error && packet_length) {
+        if (pf_app_shell_write(packet, packet_length) != 0)
+            error = L"终端输入队列已满或连接已关闭，粘贴未提交，请稍后重试。";
+        else {
+            ui_terminal_clear_selection();
+            ui_terminal_follow_input();
+            InvalidateRect(g_window, &g_layout.rules_body, FALSE);
+        }
+    }
+    SecureZeroMemory(normalized, sizeof(normalized));
+    SecureZeroMemory(utf8, sizeof(utf8));
+    SecureZeroMemory(packet, sizeof(packet));
+    if (error) MessageBoxW(g_window, error, L"终端粘贴", MB_OK | MB_ICONWARNING);
 }
 
 static void ui_terminal_follow_input(void)
@@ -3394,7 +3519,15 @@ static void ui_mouse_down(int x, int y)
     if (id == HIT_TERM_CMD) {
         g_terminal_focus = 1;
         g_term_cursor_on = 1;
-
+        g_focus = FIELD_NONE;
+        ui_terminal_clear_selection();
+        if (g_terminal) {
+            ui_terminal_selection_point(x, y, &g_term_anchor_row, &g_term_anchor_col);
+            g_term_end_row = g_term_anchor_row;
+            g_term_end_col = g_term_anchor_col;
+            g_term_selecting = 1;
+            SetCapture(g_window);
+        }
         g_pressed = HIT_NONE;
         InvalidateRect(g_window, &g_layout.rules_body, FALSE);
         return;
@@ -3433,6 +3566,12 @@ static void ui_mouse_up(int x, int y)
     pf_hit_id id = hit_find(x, y);
 
     g_field_drag = FIELD_NONE;
+    if (g_term_selecting) {
+        ui_terminal_selection_point(x, y, &g_term_end_row, &g_term_end_col);
+        g_term_selected |= g_term_end_row != g_term_anchor_row ||
+                           g_term_end_col != g_term_anchor_col;
+        g_term_selecting = 0;
+    }
     if (GetCapture() == g_window)
         ReleaseCapture();
     if (g_pressed != HIT_NONE && g_pressed == id)
@@ -3460,6 +3599,11 @@ static void ui_poll(void)
     previous_rows = g_snap.rule_total;
     snprintf(previous_detail, sizeof(previous_detail), "%s", g_snap.detail);
     pf_app_get_snapshot(&next);
+    if (g_snap.terminal_generation != next.terminal_generation) {
+        ui_terminal_clear_selection();
+        g_term_high_surrogate = 0;
+        InvalidateRect(g_window, &g_layout.rules_body, FALSE);
+    }
     details_changed = previous != next.state ||
         strcmp(g_snap.hostkey_fp, next.hostkey_fp) != 0 ||
         strcmp(g_snap.auth, next.auth) != 0 ||
@@ -4174,6 +4318,7 @@ static void terminal_schedule_resize(void)
     if (rows > 120) rows = 120;
     if (cols == g_term_cols && rows == g_term_rows)
         return;
+    ui_terminal_clear_selection();
     g_term_cols = cols;
     g_term_rows = rows;
     if (g_terminal != NULL)
@@ -4203,6 +4348,9 @@ static void draw_terminal(HDC dc)
         cell_h = tm.tmHeight + tm.tmExternalLeading;
         if (cell_h < 1) cell_h = pf_ui_px(18);
     }
+    g_term_view_rect = out;
+    g_term_cell_w = cell_w;
+    g_term_cell_h = cell_h;
     g_term_visible = (out.bottom - out.top) / cell_h;
     if (g_term_visible < 1) g_term_visible = 1;
     if (g_terminal == NULL) {
@@ -4271,7 +4419,14 @@ static void draw_terminal(HDC dc)
                         fg = term_highlight_color(roles[col]);
                     if (cell.attrs.reverse) { COLORREF t = fg; fg = bg; bg = t; }
                     if (cell.attrs.conceal) fg = bg;
-                    for (int k = 0; k < VTERM_MAX_CHARS_PER_CELL && cell.chars[k]; k++) {
+                    int selected = ui_terminal_cell_selected(source_row, col);
+                    if (cell.width == 2)
+                        selected |= ui_terminal_cell_selected(source_row, col + 1);
+                    if ((cell.width == 0 || cell.chars[0] == UINT32_MAX) && col > 0)
+                        selected |= ui_terminal_cell_selected(source_row, col - 1);
+                    if (selected) { bg = RGB(58, 83, 116); fg = RGB(255, 255, 255); }
+                    for (int k = 0; k < VTERM_MAX_CHARS_PER_CELL && cell.chars[k] &&
+                                    cell.chars[k] != UINT32_MAX; k++) {
                         uint32_t cp = cell.chars[k];
                         if (cp <= 0xFFFF) chars[n++] = (wchar_t)cp;
                         else {
@@ -4941,6 +5096,7 @@ static void term_append(int kind, const wchar_t *text)
         int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, utf8,
                                         (int)sizeof(utf8), NULL, NULL);
         if (bytes > 1) {
+            ui_terminal_clear_selection();
             pf_terminal_feed(g_terminal, utf8, (size_t)bytes - 1);
             InvalidateRect(g_window, &g_layout.rules_body, FALSE);
         }
@@ -4949,7 +5105,9 @@ static void term_append(int kind, const wchar_t *text)
 
 static void free_term(void)
 {
+    ui_terminal_clear_selection();
     pf_terminal_destroy(g_terminal);
+    g_terminal = NULL;
     g_terminal_shell_requested = 0;
     g_term_scroll = 0;
 }
@@ -5014,6 +5172,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
     case WM_ERASEBKGND:
         return 1;
     case WM_SIZE:
+        ui_terminal_clear_selection();
         hide_settings_popup();
         menu_hide();
         toast_hide();
@@ -5065,6 +5224,12 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         pf_hit_id id = hit_find_ex(x, y, &index);
         TRACKMOUSEEVENT track;
 
+        if (g_term_selecting && (wparam & MK_LBUTTON)) {
+            ui_terminal_selection_point(x, y, &g_term_end_row, &g_term_end_col);
+            g_term_selected = 1;
+            InvalidateRect(window, &g_layout.rules_body, FALSE);
+            return 0;
+        }
         if (g_field_drag && (wparam & MK_LBUTTON)) {
             field_click(g_field_drag, x, 1);
             return 0;
@@ -5154,6 +5319,26 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
                                          GET_Y_LPARAM(lparam)));
 
         GetCursorPos(&screen);
+        if (g_rule_tab == 2 && hit_find(GET_X_LPARAM(lparam),
+                                       GET_Y_LPARAM(lparam)) == HIT_TERM_CMD) {
+            HMENU menu = CreatePopupMenu();
+            if (menu) {
+                AppendMenuW(menu, MF_STRING | (g_term_selected ? 0 : MF_GRAYED),
+                            1, L"复制选区	Ctrl+Shift+C");
+                AppendMenuW(menu, MF_STRING | (g_snap.terminal_ready &&
+                            IsClipboardFormatAvailable(CF_UNICODETEXT) ? 0 : MF_GRAYED),
+                            2, L"粘贴	Ctrl+Shift+V");
+                g_terminal_focus = 1;
+                g_focus = FIELD_NONE;
+                SetFocus(window);
+                UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY |
+                    TPM_RIGHTBUTTON, screen.x, screen.y, 0, window, NULL);
+                DestroyMenu(menu);
+                if (command == 1) ui_terminal_copy_selected();
+                else if (command == 2) ui_terminal_paste_clipboard();
+            }
+            return 0;
+        }
         if (field != FIELD_NONE) {
             HMENU menu = CreatePopupMenu();
             if (menu != NULL) {
@@ -5188,6 +5373,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     }
     case WM_CAPTURECHANGED:
+        g_term_selecting = 0;
         g_field_drag = FIELD_NONE;
         return 0;
     case WM_LBUTTONDOWN:
@@ -5217,6 +5403,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         if (packet != NULL && packet->generation == current.terminal_generation) {
             ui_terminal_ensure();
             if (g_terminal != NULL) {
+                ui_terminal_clear_selection();
                 pf_terminal_feed(g_terminal, packet->bytes, packet->length);
                 InvalidateRect(window, &g_layout.rules_body, FALSE);
             }
@@ -5226,6 +5413,11 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
     }
     case WM_CHAR:
         if (g_terminal_focus) {
+            /* TranslateMessage can produce uppercase C/V for Ctrl+Shift shortcuts. */
+            if ((GetKeyState(VK_CONTROL) & 0x8000) &&
+                (GetKeyState(VK_SHIFT) & 0x8000) &&
+                (wparam == 'C' || wparam == 'c' || wparam == 'V' || wparam == 'v' ||
+                 wparam == 3 || wparam == 22)) return 0;
             if (wparam >= 0xD800 && wparam <= 0xDBFF) {
                 g_term_high_surrogate = (WCHAR)wparam;
                 return 0;
@@ -5258,6 +5450,11 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_KEYDOWN:
         if (g_terminal_focus) {
+            if ((GetKeyState(VK_CONTROL) & 0x8000) &&
+                (GetKeyState(VK_SHIFT) & 0x8000)) {
+                if (wparam == 'C') { ui_terminal_copy_selected(); return 0; }
+                if (wparam == 'V') { ui_terminal_paste_clipboard(); return 0; }
+            }
             if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'C') {
                 ui_terminal_follow_input();
                 pf_app_shell_interrupt();

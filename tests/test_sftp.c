@@ -16,6 +16,7 @@ int main(void) {
     WSADATA ws; pf_mock_sshd *server=NULL; unsigned short port=0; pf_ssh_options o={0};
     wchar_t root[MAX_PATH],dir[MAX_PATH],local[MAX_PATH],hosts[MAX_PATH];
     char *payload=malloc(512*1024); int ready;
+    pf_mock_sftp_modes modes={0};
     WSAStartup(MAKEWORD(2,2),&ws); GetTempPathW(MAX_PATH,root);
     swprintf(dir,MAX_PATH,L"%spf_sftp_mock_%lu",root,GetCurrentProcessId()); CreateDirectoryW(dir,NULL);
     swprintf(hosts,MAX_PATH,L"%ls\\known_hosts",dir); swprintf(local,MAX_PATH,L"%ls\\file.bin",dir);
@@ -38,7 +39,12 @@ int main(void) {
             "new listing refreshes directory entries");
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,"hello",5),"real SFTP download matches bytes");
         write_local(local,payload,512*1024);
-        check(!pf_sftp_request(3,"/new.bin",local)&&wait_idle(),"real SFTP upload completes");
+        check(!pf_sftp_request(3,"/new.bin",local)&&wait_idle()&&!strcmp(snap.detail,"传输完成"),"real SFTP upload completes");
+        pf_mock_sshd_sftp_modes(server,&modes);
+        printf("wire OPEN permissions: %04lo; final new permissions: %04lo\n",
+               modes.open_mode, modes.new_mode&07777);
+        check((modes.new_mode&07777)==0644 && modes.setstat_count==1 &&
+              !modes.write_before_setstat,"new upload sets raw POSIX 0644 before writing");
         write_local(local,"old",3);
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,payload,512*1024),"uploaded binary survives short-read download");
         write_local(local,"preserve",8);
@@ -60,6 +66,8 @@ int main(void) {
             check(wait_idle()&&equals(local,"preserve",8),"cancel download preserves destination");
         }
         check(!pf_sftp_request(1,"/missing",NULL)&&wait_idle(),"listing error returns idle");
+        /* Baseline the current listing generation before testing status-only updates. */
+        pf_sftp_refresh_snapshot(&incremental,0);
         write_local(local,"replacement",11); pf_sftp_request(3,"/sample.bin",local);
         { DWORD start=GetTickCount(); do { pf_sftp_get_snapshot(&snap); if(snap.overwrite)break; Sleep(10); } while(GetTickCount()-start<5000); }
         check(snap.overwrite,"existing upload requires overwrite decision");
@@ -73,7 +81,10 @@ int main(void) {
             "status-only refresh clears overwrite decision after rejection");
         pf_sftp_request(3,"/sample.bin",local);
         { DWORD start=GetTickCount(); do { pf_sftp_get_snapshot(&snap); if(snap.overwrite)break; Sleep(10); } while(GetTickCount()-start<5000); }
-        pf_sftp_confirm(1); check(wait_idle(),"confirmed upload completes");
+        pf_sftp_confirm(1); check(wait_idle()&&!strcmp(snap.detail,"传输完成"),"confirmed upload completes");
+        pf_mock_sshd_sftp_modes(server,&modes);
+        check((modes.existing_mode&07777)==0640 && modes.setstat_count==1,
+              "overwrite preserves existing 0640 mode without SETSTAT");
         check(!pf_sftp_request(2,"/sample.bin",local)&&wait_idle()&&equals(local,"replacement",11),"confirmed overwrite verified through protocol");
     }
     pf_sftp_get_snapshot(&missed_disconnect);

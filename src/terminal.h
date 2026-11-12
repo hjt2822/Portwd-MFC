@@ -43,6 +43,15 @@ int pf_terminal_scrollback_offset(const pf_terminal *terminal);
 void pf_terminal_key(pf_terminal *terminal, VTermKey key, VTermModifier mods);
 void pf_terminal_text(pf_terminal *terminal, uint32_t codepoint,
                       VTermModifier mods);
+/* Inclusive cells in history+screen coordinates. Caller frees UTF-8 result.
+ * Hard/soft screen row boundaries are exported as CRLF. */
+char *pf_terminal_copy_range(pf_terminal *terminal, int row1, int col1,
+                              int row2, int col2);
+/* Build one packet without invoking the external output callback. libvterm's
+ * keyboard start/end paste APIs emit markers only in DECSET 2004 mode.
+ * Returns -1 on insufficient capacity; no partial packet may be submitted. */
+int pf_terminal_build_paste(pf_terminal *terminal, const char *text, size_t length,
+                            char *packet, size_t capacity, size_t *packet_length);
 void pf_terminal_paste_begin(pf_terminal *terminal);
 void pf_terminal_paste_end(pf_terminal *terminal);
 

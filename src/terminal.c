@@ -30,11 +30,23 @@ struct pf_terminal {
     int scrollback_head;
     int scrollback_count;
     int scrollback_offset;
+    char *paste_packet;
+    size_t paste_capacity, paste_length;
+    int paste_overflow;
 };
 
 static void output_cb(const char *bytes, size_t length, void *opaque)
 {
     pf_terminal *terminal = opaque;
+    if (terminal->paste_packet != NULL) {
+        if (length > terminal->paste_capacity - terminal->paste_length)
+            terminal->paste_overflow = 1;
+        else {
+            memcpy(terminal->paste_packet + terminal->paste_length, bytes, length);
+            terminal->paste_length += length;
+        }
+        return;
+    }
     if (terminal->output != NULL)
         terminal->output(bytes, length, terminal->output_opaque);
 }
@@ -390,6 +402,88 @@ void pf_terminal_text(pf_terminal *terminal, uint32_t codepoint,
 {
     if (terminal != NULL)
         vterm_keyboard_unichar(terminal->vt, codepoint, mods);
+}
+
+static int range_cell(pf_terminal *terminal, int row, int col,
+                      VTermScreenCell *cell)
+{
+    int history = pf_terminal_scrollback_count(terminal);
+    return row < history
+        ? pf_terminal_get_scrollback_cell(terminal, row, col, cell)
+        : pf_terminal_get_cell(terminal, row - history, col, cell);
+}
+
+char *pf_terminal_copy_range(pf_terminal *terminal, int row1, int col1,
+                              int row2, int col2)
+{
+    pf_terminal_info info;
+    size_t used = 0, capacity;
+    char *text;
+    if (!terminal || pf_terminal_get_info(terminal, &info) != 0) return NULL;
+    if (row1 > row2 || (row1 == row2 && col1 > col2)) {
+        int t = row1; row1 = row2; row2 = t;
+        t = col1; col1 = col2; col2 = t;
+    }
+    if (row1 < 0 || row2 >= pf_terminal_scrollback_count(terminal) + info.rows ||
+        col1 < 0 || col2 < 0 || col1 >= info.cols || col2 >= info.cols) return NULL;
+    capacity = (size_t)(row2 - row1 + 1) *
+        ((size_t)info.cols * VTERM_MAX_CHARS_PER_CELL * 4 + 2) + 1;
+    text = malloc(capacity);
+    if (!text) return NULL;
+    for (int row = row1; row <= row2; row++) {
+        int start = row == row1 ? col1 : 0;
+        int end = row == row2 ? col2 : info.cols - 1;
+        VTermScreenCell cell;
+        /* A selection touching a wide continuation includes its base cell. */
+        if (start > 0 && range_cell(terminal, row, start, &cell) &&
+            (cell.width == 0 || cell.chars[0] == UINT32_MAX)) start--;
+        for (int col = start; col <= end; col++) {
+            if (!range_cell(terminal, row, col, &cell)) continue;
+            if (cell.width == 0 || cell.chars[0] == UINT32_MAX) continue;
+            for (int k = 0; k < VTERM_MAX_CHARS_PER_CELL; k++) {
+                uint32_t cp = cell.chars[k];
+                if (!cp) { if (k) break; cp = ' '; }
+                if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+                if (cp < 0x80) text[used++] = (char)cp;
+                else if (cp < 0x800) {
+                    text[used++] = (char)(0xc0 | (cp >> 6));
+                    text[used++] = (char)(0x80 | (cp & 63));
+                } else if (cp < 0x10000) {
+                    text[used++] = (char)(0xe0 | (cp >> 12));
+                    text[used++] = (char)(0x80 | ((cp >> 6) & 63));
+                    text[used++] = (char)(0x80 | (cp & 63));
+                } else {
+                    text[used++] = (char)(0xf0 | (cp >> 18));
+                    text[used++] = (char)(0x80 | ((cp >> 12) & 63));
+                    text[used++] = (char)(0x80 | ((cp >> 6) & 63));
+                    text[used++] = (char)(0x80 | (cp & 63));
+                }
+                if (!cell.chars[0]) break;
+            }
+        }
+        if (row < row2) { text[used++] = '\r'; text[used++] = '\n'; }
+    }
+    text[used] = 0;
+    return text;
+}
+
+int pf_terminal_build_paste(pf_terminal *terminal, const char *text, size_t length,
+                            char *packet, size_t capacity, size_t *packet_length)
+{
+    if (packet_length) *packet_length = 0;
+    if (!terminal || !text || !packet || !packet_length || terminal->paste_packet)
+        return -1;
+    terminal->paste_packet = packet;
+    terminal->paste_capacity = capacity;
+    terminal->paste_length = 0;
+    terminal->paste_overflow = 0;
+    vterm_keyboard_start_paste(terminal->vt);
+    output_cb(text, length, terminal);
+    vterm_keyboard_end_paste(terminal->vt);
+    terminal->paste_packet = NULL;
+    if (terminal->paste_overflow) return -1;
+    *packet_length = terminal->paste_length;
+    return 0;
 }
 
 void pf_terminal_paste_begin(pf_terminal *terminal)
