@@ -669,6 +669,7 @@ static void session_loop(pf_ssh *s, ssh_session session)
     pf_ssh_forward fw[PF_SSH_MAX_FORWARDS];
     unsigned bound[PF_SSH_MAX_FORWARDS] = {0};
     unsigned count = 0, index = 0;
+    int retained[PF_SSH_MAX_FORWARDS] = {0};
     int phase = 0;
 
     while (!stop_requested(s) && ssh_is_connected(session)) {
@@ -695,6 +696,21 @@ static void session_loop(pf_ssh *s, ssh_session session)
                 count = s->pending_count;
                 memcpy(fw, s->pending, count * sizeof(*fw));
                 s->forward_table_dirty = 0;
+                memset(retained, 0, sizeof(retained));
+                memset(bound, 0, sizeof(bound));
+                /* Match existing listeners one-to-one, including ephemeral
+                   requests. Only removed/redefined listeners are cancelled. */
+                for (unsigned n = 0; n < count; n++) {
+                    for (unsigned old = 0; old < s->forward_count; old++) {
+                        if (!retained[old] && s->bound[old] != 0 &&
+                            fw[n].port == s->forwards[old].port &&
+                            strcmp(fw[n].address, s->forwards[old].address) == 0) {
+                            retained[old] = 1;
+                            bound[n] = s->bound[old];
+                            break;
+                        }
+                    }
+                }
                 phase = 1;
                 index = 0;
                 control_started = GetTickCount();
@@ -704,6 +720,9 @@ static void session_loop(pf_ssh *s, ssh_session session)
         if (phase != 0 && GetTickCount() - control_started >= 10000)
             goto forward_failed;
         if (phase == 1) {
+            while (index < s->forward_count &&
+                   (retained[index] || s->bound[index] == 0))
+                index++;
             if (index < s->forward_count) {
                 rc = ssh_channel_cancel_forward(session,
                         s->forwards[index].address, (int)s->bound[index]);
@@ -716,14 +735,19 @@ static void session_loop(pf_ssh *s, ssh_session session)
             } else {
                 phase = 2;
                 index = 0;
-                /* Old listeners are gone. New bindings acquire their own
-                   rule slots as each global request completes. */
+                /* Publish retained listeners at their new table indices. */
                 s->forward_count = count;
                 memcpy(s->forwards, fw, count * sizeof(*fw));
-                memset(s->bound, 0, sizeof(s->bound));
+                memcpy(s->bound, bound, sizeof(s->bound));
+                for (unsigned n = 0; n < count; n++) {
+                    if (bound[n] != 0)
+                        emit(s, PF_SSH_EV_FORWARD_BOUND, n, bound[n], NULL, NULL);
+                }
             }
         }
         if (phase == 2) {
+            while (index < count && bound[index] != 0)
+                index++;
             if (index < count) {
                 int port = 0;
                 rc = ssh_channel_listen_forward(session, fw[index].address,
@@ -738,7 +762,14 @@ static void session_loop(pf_ssh *s, ssh_session session)
                     index++;
                     control_started = GetTickCount();
                 } else if (rc != SSH_AGAIN) {
-                    goto forward_failed;
+                    if (!ssh_is_connected(session))
+                        goto forward_failed;
+                    /* A refused listener is a rule failure, not a reason to
+                       tear down the authenticated SSH session. */
+                    emit(s, PF_SSH_EV_FORWARD_FAIL, index, 0, NULL,
+                         "updated listener was refused; SSH connection retained");
+                    index++;
+                    control_started = GetTickCount();
                 }
             } else {
                 phase = 0;

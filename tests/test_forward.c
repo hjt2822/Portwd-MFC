@@ -922,7 +922,12 @@ int main(void)
     test_reconnect(manager, server, 0, fixed_port,
                    pf_mock_sshd_connections(server));
     test_rule_retarget(manager, 0, fixed_port, free_port(), echo_port);
-    test_apply(manager, rules, echo_port, fixed_port);
+    {
+        int connections = pf_mock_sshd_connections(server);
+        test_apply(manager, rules, echo_port, fixed_port);
+        check(pf_mock_sshd_connections(server) == connections,
+              "apply: editing rules retains the existing SSH connection");
+    }
     test_stress(manager, fixed_port);
     {
         int connections = pf_mock_sshd_connections(server);

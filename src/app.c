@@ -21,6 +21,7 @@ typedef enum {
     APP_CMD_SFTP_DISCONNECT,
     APP_CMD_SAVE,
     APP_CMD_RULE_ADD,
+    APP_CMD_RULE_UPDATE,
     APP_CMD_RULE_REMOVE,
     APP_CMD_RULE_RESTORE,
     APP_CMD_RULE_ENABLE,
@@ -290,19 +291,20 @@ static int apply_runtime_rules(void)
                                   g_config.socks_bind);
 }
 
-static int count_socks_rules(void)
+static int count_socks_rules(int skip_index)
 {
     int count = 0;
 
     for (int i = 0; i < g_config.rule_count; i++) {
-        if (g_config.rules[i].kind == PF_RULE_SOCKS)
+        if (i != skip_index && g_config.rules[i].kind == PF_RULE_SOCKS)
             count++;
     }
     return count;
 }
 
 /* Returns a Chinese reason when the new row cannot be added. */
-static const char *rule_reject_reason(const pf_rule *rule, int skip_index)
+static const char *rule_reject_reason(const pf_rule *rule, int skip_index,
+                                      int check_capacity)
 {
     if (rule == NULL)
         return "规则无效";
@@ -335,10 +337,17 @@ static const char *rule_reject_reason(const pf_rule *rule, int skip_index)
             if (g_config.rules[i].local_port == rule->local_port)
                 return "该本机端口已有监听规则";
         }
-    } else if (count_socks_rules() >= 1) {
+    } else if (count_socks_rules(skip_index) >= 1) {
         return "只能创建一条 SOCKS5 规则";
     }
-    if (g_config.rule_count >= PF_CONFIG_MAX_RULES)
+    if (rule->kind == PF_RULE_SOCKS) {
+        for (int i = 0; i < g_config.rule_count; i++) {
+            if (i != skip_index && g_config.rules[i].kind == PF_RULE_LOCAL &&
+                g_config.rules[i].local_port == rule->local_port)
+                return "该本机端口已有监听规则";
+        }
+    }
+    if (check_capacity && g_config.rule_count >= PF_CONFIG_MAX_RULES)
         return "最多支持 64 条规则";
     return NULL;
 }
@@ -347,7 +356,7 @@ static void handle_rule_add(const app_cmd *cmd)
 {
     rule_backup backup;
     pf_rule rule = cmd->rule;
-    const char *reason = rule_reject_reason(&rule, -1);
+    const char *reason = rule_reject_reason(&rule, -1, 1);
 
     if (reason != NULL) {
         pf_log_write(PF_LOG_ERROR, "规则创建被拒绝：%s", reason);
@@ -383,6 +392,61 @@ static void handle_rule_add(const app_cmd *cmd)
                      (unsigned)rule.remote_port);
     else
         pf_log_write(PF_LOG_INFO, "已创建转发规则：远程 %u → 本地 %u",
+                     (unsigned)rule.remote_port, (unsigned)rule.local_port);
+}
+
+static void handle_rule_update(const app_cmd *cmd)
+{
+    rule_backup backup;
+    pf_rule rule = cmd->rule;
+    int index = cmd->index;
+    const char *reason;
+
+    if (index < 0 || index >= g_config.rule_count) {
+        pf_log_write(PF_LOG_ERROR, "更新规则失败：规则不存在");
+        g_rules_seq++;
+        return;
+    }
+    if (rule.kind != g_config.rules[index].kind) {
+        pf_log_write(PF_LOG_ERROR, "更新规则失败：不能更改转发方向");
+        g_rules_seq++;
+        return;
+    }
+    /* The table stays the same size, so the capacity check does not apply. */
+    reason = rule_reject_reason(&rule, index, 0);
+    if (reason != NULL) {
+        pf_log_write(PF_LOG_ERROR, "规则更新被拒绝：%s", reason);
+        g_rules_seq++;
+        return;
+    }
+
+    rules_backup_save(&backup);
+    if (pf_config_set_rule(&g_config, index, rule.kind, rule.remote_port,
+                           rule.local_port, rule.target_host) != 0) {
+        pf_log_write(PF_LOG_ERROR, "更新规则失败：规则无效");
+        g_rules_seq++;
+        return;
+    }
+
+    if (apply_runtime_rules() != 0) {
+        rules_backup_restore(&backup);
+        apply_runtime_rules();
+        pf_log_write(PF_LOG_ERROR, "规则应用失败，更新已回滚");
+        g_rules_seq++;
+        return;
+    }
+
+    save_config();
+    g_rules_seq++;
+    if (rule.kind == PF_RULE_SOCKS)
+        pf_log_write(PF_LOG_INFO, "已更新 SOCKS5 规则：127.0.0.1:%u",
+                     (unsigned)rule.local_port);
+    else if (rule.kind == PF_RULE_LOCAL)
+        pf_log_write(PF_LOG_INFO, "已更新本地转发规则：127.0.0.1:%u → %s:%u",
+                     (unsigned)rule.local_port, rule.target_host,
+                     (unsigned)rule.remote_port);
+    else
+        pf_log_write(PF_LOG_INFO, "已更新转发规则：远程 %u → 本地 %u",
                      (unsigned)rule.remote_port, (unsigned)rule.local_port);
 }
 
@@ -443,7 +507,7 @@ static void handle_rule_restore(const app_cmd *cmd)
         g_rules_seq++;
         return;
     }
-    reason = rule_reject_reason(&rule, -1);
+    reason = rule_reject_reason(&rule, -1, 1);
     if (reason != NULL) {
         pf_log_write(PF_LOG_ERROR, "撤销删除失败：%s", reason);
         g_rules_seq++;
@@ -814,6 +878,9 @@ static void handle_command(app_cmd *cmd)
         break;
     case APP_CMD_RULE_ADD:
         handle_rule_add(cmd);
+        break;
+    case APP_CMD_RULE_UPDATE:
+        handle_rule_update(cmd);
         break;
     case APP_CMD_RULE_REMOVE:
         handle_rule_remove(cmd);
@@ -1285,6 +1352,20 @@ int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
                     unsigned short local_port)
 {
     return pf_app_add_rule_ex(kind, remote_port, local_port, NULL);
+}
+
+int pf_app_update_rule(int index, const pf_rule *rule)
+{
+    app_cmd cmd;
+
+    if (rule == NULL || index < 0 ||
+        memchr(rule->target_host, '\0', sizeof(rule->target_host)) == NULL)
+        return -1;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_RULE_UPDATE;
+    cmd.index = index;
+    cmd.rule = *rule;
+    return queue_push(&cmd);
 }
 
 int pf_app_remove_rule(int index)

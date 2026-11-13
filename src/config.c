@@ -411,6 +411,35 @@ int pf_config_remove_rule(pf_config *cfg, int index)
     return 0;
 }
 
+int pf_config_set_rule(pf_config *cfg, int index, pf_rule_kind kind,
+                       unsigned short remote_port, unsigned short local_port,
+                       const char *target_host)
+{
+    pf_rule rule;
+
+    if (cfg == NULL || index < 0 || index >= cfg->rule_count)
+        return -1;
+    if (kind != PF_RULE_FORWARD && kind != PF_RULE_SOCKS &&
+        kind != PF_RULE_LOCAL)
+        return -1;
+    if (local_port == 0)
+        return -1;
+    if ((kind == PF_RULE_FORWARD || kind == PF_RULE_LOCAL) && remote_port == 0)
+        return -1;
+
+    memset(&rule, 0, sizeof(rule));
+    rule.kind = kind;
+    rule.remote_port = (kind == PF_RULE_SOCKS) ? 0 : remote_port;
+    rule.local_port = local_port;
+    if (kind == PF_RULE_LOCAL)
+        set_string(rule.target_host, sizeof(rule.target_host),
+                   (target_host != NULL && *target_host != '\0')
+                       ? target_host
+                       : "127.0.0.1");
+    cfg->rules[index] = rule;
+    return 0;
+}
+
 int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
 {
     unsigned char *raw = NULL;

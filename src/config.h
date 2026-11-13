@@ -100,6 +100,15 @@ int pf_config_add_rule_ex(pf_config *cfg, pf_rule_kind kind,
 
 int pf_config_remove_rule(pf_config *cfg, int index);
 
+/*
+ * Replaces the rule at index without moving it. Same field validation as
+ * pf_config_add_rule_ex; the runtime enable switch is owned by the caller.
+ * Returns 0 on success, -1 on an invalid index or rule.
+ */
+int pf_config_set_rule(pf_config *cfg, int index, pf_rule_kind kind,
+                       unsigned short remote_port, unsigned short local_port,
+                       const char *target_host);
+
 /* Wipes and releases heap members. Safe to call twice. */
 void pf_config_free(pf_config *cfg);
 

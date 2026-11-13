@@ -204,6 +204,7 @@ static int g_hit_count;
 static int g_rule_tab;
 static int g_last_rule_tab;
 static int g_forward_dir; /* 0 = remote->local, 1 = local->remote */
+static int g_rule_edit_index = -1;
 static int g_rule_scroll;
 static int g_rule_visible;
 static int g_hover_index = -1;
@@ -2405,7 +2406,7 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
     rect_set(&title, pf_ui_px(22), pf_ui_px(16), pf_ui_px(300),
              pf_ui_px(44));
     pf_ui_text(buffer.dc, pf_theme_cur.body_semi, pf_theme_cur.text,
-               dlg_local_page()
+               g_rule_edit_index >= 0 ? L"编辑规则" : dlg_local_page()
                    ? L"新建本地转发规则"
                    : (g_rule_tab == 0 ? L"新建端口转发规则"
                                       : L"新建 SOCKS5 代理"),
@@ -2546,8 +2547,9 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
     footer_note.left = pf_ui_px(22);
     footer_note.right = layout.cancel.left - pf_ui_px(12);
     pf_ui_text(buffer.dc, pf_theme_cur.body_sm, pf_theme_cur.faint,
-               app_online() ? L"创建后立即在当前会话中启动。"
-                            : L"规则先保存，建立会话后自动启动。",
+               g_rule_edit_index >= 0 ? L"保存后应用修改，保留规则启停状态。" :
+               (app_online() ? L"创建后立即在当前会话中启动。"
+                            : L"规则先保存，建立会话后自动启动。"),
                footer_note,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                    DT_NOPREFIX);
@@ -2558,7 +2560,8 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
                      : (g_rule_dialog_hover == DLG_HIT_CANCEL ? PF_PART_HOVER
                                                              : PF_PART_NORMAL));
     pf_ui_button(buffer.dc, layout.submit,
-                 app_online() ? L"创建并启动" : L"创建规则", PF_BUTTON_PRIMARY,
+                 g_rule_edit_index >= 0 ? L"保存修改" :
+                 (app_online() ? L"创建并启动" : L"创建规则"), PF_BUTTON_PRIMARY,
                  g_rule_dialog_pressed == DLG_HIT_SUBMIT
                      ? PF_PART_PRESSED
                      : (g_rule_dialog_hover == DLG_HIT_SUBMIT ? PF_PART_HOVER
@@ -2597,7 +2600,7 @@ static void rule_dialog_submit(void)
 
     if (g_rule_pending)
         return;
-    if (g_snap.rule_total >= PF_CONFIG_MAX_RULES) {
+    if (g_rule_edit_index < 0 && g_snap.rule_total >= PF_CONFIG_MAX_RULES) {
         dlg_set_error(L"最多支持 64 条规则");
         return;
     }
@@ -2607,7 +2610,8 @@ static void rule_dialog_submit(void)
             return;
         }
         for (int i = 0; i < g_snap.rule_total && i < PF_CONFIG_MAX_RULES; i++) {
-            if (g_snap.rules[i].rule.kind == PF_RULE_FORWARD &&
+            if (i != g_rule_edit_index &&
+                g_snap.rules[i].rule.kind == PF_RULE_FORWARD &&
                 g_snap.rules[i].rule.remote_port == remote) {
                 dlg_set_error(L"该远程端口已有转发规则");
                 return;
@@ -2630,7 +2634,7 @@ static void rule_dialog_submit(void)
             dlg_set_error(L"目标端口需为 1–65535 的整数");
             return;
         }
-    } else if (rule_kind_count(PF_RULE_SOCKS) >= 1) {
+    } else if (g_rule_edit_index < 0 && rule_kind_count(PF_RULE_SOCKS) >= 1) {
         dlg_set_error(L"只能创建一条 SOCKS5 规则");
         return;
     }
@@ -2640,9 +2644,10 @@ static void rule_dialog_submit(void)
                           : L"本地端口需为 1–65535 的整数");
         return;
     }
-    if (kind == PF_RULE_LOCAL) {
+    if (kind == PF_RULE_LOCAL || kind == PF_RULE_SOCKS) {
         for (int i = 0; i < g_snap.rule_total && i < PF_CONFIG_MAX_RULES; i++) {
-            if ((g_snap.rules[i].rule.kind == PF_RULE_LOCAL ||
+            if (i != g_rule_edit_index &&
+                (g_snap.rules[i].rule.kind == PF_RULE_LOCAL ||
                  g_snap.rules[i].rule.kind == PF_RULE_SOCKS) &&
                 g_snap.rules[i].rule.local_port == local) {
                 dlg_set_error(L"该本机端口已有监听规则");
@@ -2651,8 +2656,16 @@ static void rule_dialog_submit(void)
         }
     }
 
-    if (pf_app_add_rule_ex(kind, remote, local,
-                           kind == PF_RULE_LOCAL ? target : NULL) != 0) {
+    pf_rule updated = {0};
+    updated.kind = kind;
+    updated.remote_port = remote;
+    updated.local_port = local;
+    memcpy(updated.target_host, target, sizeof(target));
+    int rc = g_rule_edit_index >= 0
+        ? pf_app_update_rule(g_rule_edit_index, &updated)
+        : pf_app_add_rule_ex(kind, remote, local,
+                            kind == PF_RULE_LOCAL ? target : NULL);
+    if (rc != 0) {
         dlg_set_error(L"请求未能提交，请稍后重试");
         return;
     }
@@ -2660,8 +2673,9 @@ static void rule_dialog_submit(void)
     g_rule_seq_seen = g_snap.rules_seq;
     g_rule_pending_ms = GetTickCount64();
     DestroyWindow(g_rule_dialog);
-    toast_show(app_online() ? L"规则已创建并开始应用"
-                            : L"规则已创建，建立会话后自动启动",
+    toast_show(g_rule_edit_index >= 0 ? L"修改请求已提交" :
+               (app_online() ? L"规则已创建并开始应用"
+                            : L"规则已创建，建立会话后自动启动"),
                0, 0, NULL, 0);
 }
 
@@ -2898,7 +2912,7 @@ static LRESULT CALLBACK rule_dialog_proc(HWND window, UINT message,
     }
 }
 
-static void ui_rule_dialog_open(void)
+static void ui_rule_dialog_open(int edit_index)
 {
     RECT main_rc;
     MSG msg;
@@ -2910,7 +2924,10 @@ static void ui_rule_dialog_open(void)
 
     if (g_rule_dialog != NULL || g_rule_pending)
         return;
-    if (g_snap.rule_total >= PF_CONFIG_MAX_RULES) {
+    if (edit_index >= g_snap.rule_total)
+        return;
+    g_rule_edit_index = edit_index;
+    if (edit_index < 0 && g_snap.rule_total >= PF_CONFIG_MAX_RULES) {
         pf_log_write(PF_LOG_WARN, "规则数量已达上限（64 条）");
         return;
     }
@@ -2924,6 +2941,15 @@ static void ui_rule_dialog_open(void)
     g_rule_dlg_caret[0] = 0;
     g_rule_dlg_caret[1] = 0;
     g_rule_dlg_caret[2] = 0;
+    if (edit_index >= 0) {
+        const pf_rule *rule = &g_snap.rules[edit_index].rule;
+        _snwprintf(g_rule_dlg_remote, 6, L"%u", (unsigned)rule->remote_port);
+        _snwprintf(g_rule_dlg_local, 6, L"%u", (unsigned)rule->local_port);
+        pf_utf8_to_wide(rule->target_host, g_rule_dlg_target, 256);
+        g_rule_dlg_caret[0] = (int)wcslen(g_rule_dlg_target);
+        g_rule_dlg_caret[1] = (int)wcslen(g_rule_dlg_remote);
+        g_rule_dlg_caret[2] = (int)wcslen(g_rule_dlg_local);
+    }
     g_rule_dlg_error[0] = L'\0';
     g_rule_dialog_focus = 0;
     g_rule_dialog_hover = DLG_HIT_NONE;
@@ -3130,7 +3156,7 @@ static int menu_item_at(int x, int y)
 
     pt.x = x;
     pt.y = y;
-    for (int item = 0; item < 2; item++) {
+    for (int item = 0; item < 3; item++) {
         RECT rc = menu_item_rect(item);
 
         if (PtInRect(&rc, pt))
@@ -3155,11 +3181,11 @@ static void menu_ensure(void)
         return;
     g_menu_window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                     PF_UI_MENU_CLASS, L"", WS_POPUP, 0, 0,
-                                    pf_ui_px(176), pf_ui_px(80), g_window, NULL,
+                                    pf_ui_px(176), pf_ui_px(114), g_window, NULL,
                                     GetModuleHandleW(NULL), NULL);
     if (g_menu_window == NULL)
         return;
-    region = CreateRoundRectRgn(0, 0, pf_ui_px(176) + 1, pf_ui_px(80) + 1,
+    region = CreateRoundRectRgn(0, 0, pf_ui_px(176) + 1, pf_ui_px(114) + 1,
                                 pf_ui_px(8), pf_ui_px(8));
     SetWindowRgn(g_menu_window, region, TRUE);
 }
@@ -3168,7 +3194,7 @@ static void menu_open(int row, int screen_x, int screen_y)
 {
     RECT work;
     int width = pf_ui_px(176);
-    int height = pf_ui_px(80);
+    int height = pf_ui_px(114);
     MONITORINFO info;
     HMONITOR monitor;
 
@@ -3213,6 +3239,8 @@ static void menu_activate(int item)
         ui_rule_toggle(row, !enabled);
     else if (item == 1)
         ui_rule_delete(row);
+    else if (item == 2)
+        ui_rule_dialog_open(row);
 }
 
 static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
@@ -3238,7 +3266,7 @@ static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
             InflateRect(&rc, -1, -1);
             pf_ui_round(buffer.dc, rc, pf_ui_px(8), pf_theme_cur.panel_2,
                         pf_theme_cur.line_hover);
-            for (int item = 0; item < 2; item++) {
+            for (int item = 0; item < 3; item++) {
                 RECT row = menu_item_rect(item);
                 RECT text_rc;
                 int disabled = (item == 0 && !online);
@@ -3254,7 +3282,7 @@ static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
                 text_rc.left += pf_ui_px(12);
                 pf_ui_text(buffer.dc, pf_theme_cur.body_sm, color,
                            item == 0 ? (enabled ? L"停止规则" : L"启动规则")
-                                     : L"删除规则",
+                                     : (item == 1 ? L"删除规则" : L"编辑规则"),
                            text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
                                         DT_NOPREFIX);
             }
@@ -3267,7 +3295,7 @@ static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
         int hover = -1;
         RECT rc;
 
-        for (int item = 0; item < 2; item++) {
+        for (int item = 0; item < 3; item++) {
             POINT pt;
 
             pt.x = GET_X_LPARAM(lparam);
@@ -3612,7 +3640,7 @@ static void ui_click_release(pf_hit_id id)
         terminal_schedule_resize();
         break;
     case HIT_RULE_ADD:
-        ui_rule_dialog_open();
+        ui_rule_dialog_open(-1);
         break;
     case HIT_RULE_TOGGLE:
         if (g_click_index >= 0 && g_click_index < g_snap.rule_total)
@@ -5054,7 +5082,7 @@ static void draw_rules(HDC dc)
     cell.left += pf_ui_px(13);
     cell.right -= pf_ui_px(13);
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
-               L"右键规则可快速启停或删除", cell,
+               L"右键规则可编辑、启停或删除", cell,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     if (g_rule_pending) {
         pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.amber,
@@ -5647,6 +5675,9 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             }
             return 0;
         }
+        POINT client_point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        if (g_rule_tab > 1 || !PtInRect(&g_layout.rules_body, client_point))
+            return 0;
         row = rule_row_at(GET_Y_LPARAM(lparam));
         if (row >= 0)
             menu_open(row, screen.x, screen.y);

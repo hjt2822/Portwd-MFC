@@ -155,6 +155,8 @@ int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
                     unsigned short local_port);
 int pf_app_add_rule_ex(pf_rule_kind kind, unsigned short remote_port,
                        unsigned short local_port, const char *target_host);
+/* Updates in place, preserving direction and enabled state. */
+int pf_app_update_rule(int index, const pf_rule *rule);
 int pf_app_remove_rule(int index);
 /* Re-inserts a deleted row (undo), restoring its runtime switch. */
 int pf_app_restore_rule(int index, const pf_rule *rule, int enabled);

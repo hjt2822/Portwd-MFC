@@ -313,6 +313,29 @@ int main(void)
     check(cfg.rules[PF_CONFIG_MAX_RULES - 1].remote_port ==
               10000 + PF_CONFIG_MAX_RULES - 1,
           "last rule intact");
+    /* Editing replaces a row in place without changing table size. */
+    check(pf_config_set_rule(&cfg, 0, PF_RULE_LOCAL, 5432, 15432,
+                              "localhost") == 0,
+          "edit a row in a full table");
+    check(cfg.rule_count == PF_CONFIG_MAX_RULES &&
+              cfg.rules[0].kind == PF_RULE_LOCAL &&
+              strcmp(cfg.rules[0].target_host, "localhost") == 0 &&
+              cfg.rules[1].remote_port == 10001,
+          "edit preserves row count and neighboring rows");
+    check(pf_config_set_rule(&cfg, 0, PF_RULE_LOCAL, 0, 15432,
+                              "localhost") != 0 &&
+              cfg.rules[0].remote_port == 5432,
+          "invalid edit leaves original row intact");
+    check(pf_config_set_rule(&cfg, -1, PF_RULE_SOCKS, 0, 1080, NULL) != 0,
+          "edit rejects invalid index");
+    check(pf_config_save(&cfg, g_ini) == 0, "save edited rule");
+    pf_config_free(&cfg);
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0 &&
+              cfg.rules[0].kind == PF_RULE_LOCAL &&
+              cfg.rules[0].local_port == 15432 &&
+              cfg.rules[0].remote_port == 5432,
+          "edited rule survives reload");
     pf_config_free(&cfg);
 
     DeleteFileW(g_ini);
