@@ -306,6 +306,9 @@ static const char *rule_reject_reason(const pf_rule *rule, int skip_index)
 {
     if (rule == NULL)
         return "规则无效";
+    if (rule->kind != PF_RULE_FORWARD && rule->kind != PF_RULE_SOCKS &&
+        rule->kind != PF_RULE_LOCAL)
+        return "规则类型无效";
     if (rule->local_port == 0)
         return "本地端口需为 1–65535 的整数";
     if (rule->kind == PF_RULE_FORWARD) {
@@ -317,6 +320,20 @@ static const char *rule_reject_reason(const pf_rule *rule, int skip_index)
                 continue;
             if (g_config.rules[i].remote_port == rule->remote_port)
                 return "该远程端口已有转发规则";
+        }
+    } else if (rule->kind == PF_RULE_LOCAL) {
+        if (rule->target_host[0] == '\0')
+            return "目标主机不能为空";
+        if (rule->remote_port == 0)
+            return "目标端口需为 1–65535 的整数";
+        for (int i = 0; i < g_config.rule_count; i++) {
+            if (i == skip_index)
+                continue;
+            if (g_config.rules[i].kind != PF_RULE_LOCAL &&
+                g_config.rules[i].kind != PF_RULE_SOCKS)
+                continue;
+            if (g_config.rules[i].local_port == rule->local_port)
+                return "该本机端口已有监听规则";
         }
     } else if (count_socks_rules() >= 1) {
         return "只能创建一条 SOCKS5 规则";
@@ -339,8 +356,8 @@ static void handle_rule_add(const app_cmd *cmd)
     }
 
     rules_backup_save(&backup);
-    if (pf_config_add_rule(&g_config, rule.kind, rule.remote_port,
-                           rule.local_port) != 0) {
+    if (pf_config_add_rule_ex(&g_config, rule.kind, rule.remote_port,
+                              rule.local_port, rule.target_host) != 0) {
         pf_log_write(PF_LOG_ERROR, "规则创建失败：规则表已满");
         g_rules_seq++;
         return;
@@ -360,6 +377,10 @@ static void handle_rule_add(const app_cmd *cmd)
     if (rule.kind == PF_RULE_SOCKS)
         pf_log_write(PF_LOG_INFO, "已创建 SOCKS5 规则：127.0.0.1:%u",
                      (unsigned)rule.local_port);
+    else if (rule.kind == PF_RULE_LOCAL)
+        pf_log_write(PF_LOG_INFO, "已创建本地转发规则：127.0.0.1:%u → %s:%u",
+                     (unsigned)rule.local_port, rule.target_host,
+                     (unsigned)rule.remote_port);
     else
         pf_log_write(PF_LOG_INFO, "已创建转发规则：远程 %u → 本地 %u",
                      (unsigned)rule.remote_port, (unsigned)rule.local_port);
@@ -400,6 +421,10 @@ static void handle_rule_remove(const app_cmd *cmd)
     if (removed.kind == PF_RULE_SOCKS)
         pf_log_write(PF_LOG_INFO, "已删除 SOCKS5 规则：127.0.0.1:%u",
                      (unsigned)removed.local_port);
+    else if (removed.kind == PF_RULE_LOCAL)
+        pf_log_write(PF_LOG_INFO, "已删除本地转发规则：127.0.0.1:%u → %s:%u",
+                     (unsigned)removed.local_port, removed.target_host,
+                     (unsigned)removed.remote_port);
     else
         pf_log_write(PF_LOG_INFO, "已删除转发规则：远程 %u → 本地 %u",
                      (unsigned)removed.remote_port,
@@ -1231,21 +1256,35 @@ int pf_app_save_config(const pf_app_credentials *creds)
     return 0;
 }
 
-int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
-                    unsigned short local_port)
+int pf_app_add_rule_ex(pf_rule_kind kind, unsigned short remote_port,
+                       unsigned short local_port, const char *target_host)
 {
     app_cmd cmd;
 
-    if (kind != PF_RULE_FORWARD && kind != PF_RULE_SOCKS)
+    if (kind != PF_RULE_FORWARD && kind != PF_RULE_SOCKS &&
+        kind != PF_RULE_LOCAL)
         return -1;
     memset(&cmd, 0, sizeof(cmd));
     cmd.kind = APP_CMD_RULE_ADD;
     cmd.rule.kind = kind;
-    cmd.rule.remote_port = (kind == PF_RULE_FORWARD) ? remote_port : 0;
+    cmd.rule.remote_port = (kind == PF_RULE_SOCKS) ? 0 : remote_port;
     cmd.rule.local_port = local_port;
+    if (kind == PF_RULE_LOCAL && target_host != NULL) {
+        size_t n = strlen(target_host);
+
+        if (n == 0 || n >= sizeof(cmd.rule.target_host))
+            return -1;
+        memcpy(cmd.rule.target_host, target_host, n + 1);
+    }
     if (queue_push(&cmd) != 0)
         return -1;
     return 0;
+}
+
+int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
+                    unsigned short local_port)
+{
+    return pf_app_add_rule_ex(kind, remote_port, local_port, NULL);
 }
 
 int pf_app_remove_rule(int index)

@@ -750,6 +750,112 @@ static void test_apply(pf_forward_manager *m, pf_rule *rules,
     test_rule_stats(m, 1, "stats: row 1 after apply");
 }
 
+static void test_local_forward(pf_mock_sshd *server, unsigned short ssh_port,
+                               unsigned short echo_port, const wchar_t *hosts)
+{
+    pf_forward_manager *m = NULL;
+    pf_ssh_options opt;
+    pf_rule rule;
+    pf_rule pair[2];
+    pf_forward_rule_status st;
+    unsigned short listen_port = free_port();
+    SOCKET fd;
+    char text[5];
+    DWORD start;
+
+    (void)server;
+    memset(&rule, 0, sizeof(rule));
+    rule.kind = PF_RULE_LOCAL;
+    rule.local_port = listen_port;
+    rule.remote_port = echo_port;
+    strcpy(rule.target_host, "127.0.0.1");
+    make_options(&opt, ssh_port, hosts);
+    check(pf_forward_start(&m, &opt, &rule, 1, "127.0.0.1", NULL) == 0,
+          "local: start a local->remote rule");
+    if (m == NULL)
+        return;
+
+    check(wait_bound(m, 0, 15000) == 0, "local: loopback listener is bound");
+    check(pf_forward_bound_port(m, 0) == listen_port,
+          "local: listener reports the requested loopback port");
+
+    fd = connect_to(listen_port);
+    check(fd != INVALID_SOCKET, "local: client connects to 127.0.0.1 listener");
+    if (fd != INVALID_SOCKET) {
+        check(send(fd, "local", 5, 0) == 5 &&
+              receive_exact(fd, text, 5) == 0 && memcmp(text, "local", 5) == 0,
+              "local: bytes travel through SSH direct-tcpip and echo back");
+        closesocket(fd);
+    }
+
+    start = GetTickCount();
+    while (GetTickCount() - start < 5000 &&
+           (pf_forward_get_rule(m, 0, &st) != 0 || st.total == 0))
+        Sleep(10);
+    check(pf_forward_get_rule(m, 0, &st) == 0 && st.total >= 1,
+          "local: row counts the relayed connection");
+    check(st.to_remote >= 5 && st.to_local >= 5,
+          "local: row counts traffic in both directions");
+
+    /* A dead remote target must not disturb the listener. */
+    {
+        pf_rule dead = rule;
+
+        dead.remote_port = free_port(); /* nothing listens there */
+        check(pf_forward_apply_rules(m, &(pf_forward_rule){dead, 1}, 1,
+                                     "127.0.0.1", NULL) == 0,
+              "local: retargeting the remote target applies");
+        fd = connect_to(listen_port);
+        check(fd != INVALID_SOCKET,
+              "local: listener still accepts after a remote retarget");
+        if (fd != INVALID_SOCKET)
+            closesocket(fd);
+        pf_forward_apply_rules(m, &(pf_forward_rule){rule, 1}, 1,
+                               "127.0.0.1", NULL);
+    }
+
+    memset(pair, 0, sizeof(pair));
+    pair[0] = rule;
+    pair[1] = rule;
+    {
+        pf_forward_manager *dup = NULL;
+
+        check(pf_forward_start(&dup, &opt, pair, 2, "127.0.0.1", NULL) != 0 &&
+              dup == NULL,
+              "local: duplicate loopback listen ports are rejected");
+    }
+
+    pair[1] = rule;
+    pair[1].target_host[0] = '\0';
+    {
+        pf_forward_manager *bad = NULL;
+
+        check(pf_forward_start(&bad, &opt, pair, 2, "127.0.0.1", NULL) != 0,
+              "local: a missing target host is rejected");
+    }
+    pair[1] = rule;
+    pair[1].kind = PF_RULE_SOCKS;
+    pair[1].remote_port = 0;
+    {
+        pf_forward_manager *bad = NULL;
+
+        check(pf_forward_start(&bad, &opt, pair, 2, "127.0.0.1", NULL) != 0,
+              "local: a SOCKS listener cannot reuse the loopback port");
+    }
+    {
+        pf_forward_manager *bad = NULL;
+        pf_rule one = rule;
+
+        one.remote_port = 0;
+        check(pf_forward_start(&bad, &opt, &one, 1, "127.0.0.1", NULL) != 0,
+              "local: a zero target port is rejected");
+    }
+
+    pf_forward_stop(m);
+    check(pf_relay_live_count() == 0,
+          "local: no relay objects remain after stop");
+}
+
 int main(void)
 {
     WSADATA data;
@@ -787,6 +893,7 @@ int main(void)
         CloseHandle(thread);
     }
     fixed_port = free_port();
+    memset(rules, 0, sizeof(rules));
     rules[0].kind = PF_RULE_FORWARD;
     rules[0].remote_port = fixed_port;
     rules[0].local_port = echo_port;
@@ -840,6 +947,9 @@ int main(void)
         check(pf_mock_sshd_connections(server) == connections,
               "no reconnect after a clean stop");
     }
+    /* The mock serves one session at a time, so the local->remote check runs
+       after the main manager is gone. */
+    test_local_forward(server, ssh_port, echo_port, hosts);
 
 done:
     pf_forward_stop(manager);

@@ -221,6 +221,63 @@ int main(void)
     check(pf_config_remove_rule(&cfg, 0) != 0, "remove out of range rejected");
     pf_config_free(&cfg);
 
+    /* local->remote rules keep their direction and target through v2 files */
+    remove_file();
+    pf_config_init(&cfg);
+    check(pf_config_add_rule_ex(&cfg, PF_RULE_LOCAL, 3306, 13306,
+                                "db.internal") == 0,
+          "add local->remote rule");
+    check(pf_config_add_rule_ex(&cfg, PF_RULE_LOCAL, 0, 13307, "x") != 0,
+          "local rule needs a target port");
+    check(pf_config_add_rule_ex(&cfg, PF_RULE_LOCAL, 3306, 0, "x") != 0,
+          "local rule needs a listen port");
+    check(pf_config_add_rule(&cfg, PF_RULE_FORWARD, 2200, 22) == 0,
+          "add remote->local rule next to it");
+    check(pf_config_save(&cfg, g_ini) == 0, "save mixed directions");
+    pf_config_free(&cfg);
+
+    text = read_whole(g_ini);
+    check(text != NULL && strstr(text, "ForwardMode0=local") != NULL &&
+              strstr(text, "TargetHost0=db.internal") != NULL,
+          "local direction is serialized");
+    check(text != NULL && strstr(text, "ForwardMode1=") == NULL,
+          "remote direction keeps its legacy file shape");
+    free(text);
+
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0, "reload mixed directions");
+    check(cfg.rule_count == 2 && cfg.rules[0].kind == PF_RULE_LOCAL &&
+              cfg.rules[0].remote_port == 3306 &&
+              cfg.rules[0].local_port == 13306 &&
+              strcmp(cfg.rules[0].target_host, "db.internal") == 0,
+          "local rule roundtrip");
+    check(cfg.rules[1].kind == PF_RULE_FORWARD &&
+              cfg.rules[1].remote_port == 2200 && cfg.rules[1].local_port == 22,
+          "remote rule unaffected by the local row");
+    pf_config_free(&cfg);
+
+    /* a hand-written local row without TargetHostN falls back to loopback */
+    {
+        FILE *f = _wfopen(g_ini, L"wb");
+
+        if (f != NULL) {
+            fputs("[frmMain]\r\nConfigVersion=2\r\n"
+                  "RemotePort0=5432\r\nLocalPort0=15432\r\n"
+                  "ForwardMode0=local\r\n"
+                  "RemotePort1=2200\r\nLocalPort1=22\r\n",
+                  f);
+            fclose(f);
+        }
+        pf_config_init(&cfg);
+        check(pf_config_load(&cfg, g_ini) == 0, "local-only file loads");
+        check(cfg.rule_count == 2 && cfg.rules[0].kind == PF_RULE_LOCAL &&
+                  strcmp(cfg.rules[0].target_host, "127.0.0.1") == 0,
+              "missing TargetHostN defaults to 127.0.0.1");
+        check(cfg.rules[1].kind == PF_RULE_FORWARD,
+              "files without ForwardModeN stay remote->local");
+        pf_config_free(&cfg);
+    }
+
     /* a DPAPI blob from another machine/user must not become a password */
     {
         FILE *f = _wfopen(g_ini, L"wb");

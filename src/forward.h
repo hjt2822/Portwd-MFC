@@ -9,9 +9,12 @@ typedef struct pf_forward_manager pf_forward_manager;
 /* Runtime rule set. The array order is the full UI row order: SOCKS occupies
    an index like any forward rule. Disabled rows stay in the list but are not
    bound. At most one SOCKS rule is accepted; it opens a loopback SOCKS5
-   CONNECT listener on its local_port. Remote bind address is explicit
-   ("0.0.0.0" matches legacy behavior); socks_bind NULL means "127.0.0.1".
-   Accepted connections keep the target they were opened with. */
+   CONNECT listener on its local_port. PF_RULE_LOCAL rows open a loopback
+   listener on local_port and relay each client to target_host:remote_port
+   through an SSH direct-tcpip channel (the host is resolved server-side).
+   Remote bind address is explicit ("0.0.0.0" matches legacy behavior);
+   socks_bind NULL means "127.0.0.1". Accepted connections keep the target
+   they were opened with. */
 int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
                      const pf_rule *rules, unsigned count,
                      const char *remote_bind, const char *socks_bind);
@@ -46,9 +49,12 @@ typedef struct {
  * channels and counters; removed, disabled or redefined rows have their relay
  * channels closed and counters reset. Enabled forward rows are rebound through
  * pf_ssh_set_forwards(), so every remote listener has a short unbound window.
- * SOCKS listeners are rebuilt when the SOCKS row changes; in-flight CONNECTs
- * are cancelled first. Validation mirrors pf_forward_start(): at most 64 rows,
- * one SOCKS row, non-zero local ports, unique non-zero remote ports. Returns
+ * SOCKS listeners are rebuilt when the SOCKS row changes; local->remote
+ * loopback listeners are rebuilt only when a local row's port, position or
+ * enabled state changes. In-flight CONNECTs are cancelled first. Validation
+ * mirrors pf_forward_start(): at most 64 rows, one SOCKS row, non-zero local
+ * ports, unique non-zero remote ports, and for local rows a non-empty target
+ * host plus a loopback port no other client-side listener uses. Returns
  * -1 on invalid input or a failed listener; the existing set is left in place
  * whenever validation fails. Control thread only.
  */

@@ -20,6 +20,19 @@
 #define PF_FORWARD_CONNECTIONS 128
 #define PF_SOCKS_CONNECTIONS 48
 #define PF_SOCKS_HANDSHAKE_MS 10000
+#define PF_LOCAL_CONNECTIONS 64
+#define PF_LOCAL_CONNECT_WAIT_MS 10000
+
+/* pf_ssh_direct_open() tokens point at one of these prefixes so the session
+   thread can route a completed direct-tcpip channel to its owner. */
+enum {
+    DIRECT_TOKEN_SOCKS = 1,
+    DIRECT_TOKEN_LOCAL = 2
+};
+
+typedef struct {
+    int kind;
+} direct_token;
 
 /* SOCKS5 client handshake states. Every step reads exactly the bytes it still
    needs, so the parser never consumes payload that follows CONNECT. */
@@ -33,6 +46,7 @@ enum {
 };
 
 typedef struct socks_conn {
+    direct_token token; /* must stay first; see local_complete routing */
     struct socks_conn *next;
     SOCKET socket;
     char host[256];
@@ -62,6 +76,24 @@ typedef struct channel_relay {
     int paused;
     ULONGLONG closing_since;
 } channel_relay;
+
+/* One accepted local-forward client. The listener thread owns the socket until
+   the SSH thread attaches it to IOCP (result 1) or reports failure (-1). */
+typedef struct local_conn {
+    direct_token token; /* must stay first; see local_complete routing */
+    struct local_conn *next;
+    SOCKET socket;
+    int slot;
+    int pending; /* handed to the SSH thread; list membership only */
+    DWORD deadline;
+    volatile LONG result;
+} local_conn;
+
+typedef struct {
+    SOCKET socket;
+    int slot;
+    unsigned short port;
+} local_listener;
 
 /* One UI row. Counters are updated from the woken IOCP threads, the SSH
    thread and the control thread, hence the interlocked access. */
@@ -105,6 +137,16 @@ struct pf_forward_manager {
     HANDLE socks_stop;
     socks_conn *socks_conns;
     unsigned socks_count;
+
+    /* local->remote loopback listeners. Owned by the listener thread except
+       for the socket array, which is only touched by the control thread. */
+    local_listener local_listeners[PF_CONFIG_MAX_RULES];
+    unsigned local_listener_count;
+    HANDLE local_thread;
+    HANDLE local_stop;
+    local_conn *local_conns;
+    unsigned local_count;
+    volatile LONG local_retiring; /* refuse new direct opens while rebuilding */
 };
 
 static void slot_attach(pf_forward_manager *m, channel_relay *c, int slot)
@@ -404,6 +446,7 @@ static unsigned __stdcall socks_thread(void *opaque)
                     closesocket(s);
                     continue;
                 }
+                c->token.kind = DIRECT_TOKEN_SOCKS;
                 c->socket = s;
                 c->state = SOCKS_GREET_HEADER;
                 c->want = 2;
@@ -508,6 +551,310 @@ static SOCKET socks_listen(const char *bind_addr, unsigned short port)
         return INVALID_SOCKET;
     }
     return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* local -> remote                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Loopback-only by design: a local forward must not expose the machine on a
+   LAN interface unless that was explicitly configured (it is not). */
+static SOCKET local_listen(unsigned short port)
+{
+    struct sockaddr_in address;
+    u_long mode = 1;
+    SOCKET s;
+
+    if (port == 0)
+        return INVALID_SOCKET;
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET)
+        return INVALID_SOCKET;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(s, (struct sockaddr *)&address, sizeof(address)) != 0 ||
+        listen(s, 64) != 0 ||
+        ioctlsocket(s, FIONBIO, &mode) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+    return s;
+}
+
+/* Session thread: publish the opened direct-tcpip channel on the accepted
+   socket. No negotiation reply is needed, unlike SOCKS. */
+static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
+{
+    local_conn *c = event->token;
+    channel_relay *relay;
+
+    if (c == NULL)
+        return;
+    if (event->channel != NULL &&
+        InterlockedCompareExchange(&m->active, 0, 0) < PF_FORWARD_CONNECTIONS) {
+        relay = calloc(1, sizeof(*relay));
+        if (relay != NULL) {
+            relay->channel = event->channel;
+            relay->relay = pf_relay_create(m->wake);
+            if (relay->relay != NULL &&
+                pf_iocp_attach(m->iocp, relay->relay, c->socket) == 0) {
+                slot_attach(m, relay, c->slot);
+                relay->next = m->channels;
+                m->channels = relay;
+                InterlockedIncrement(&m->active);
+                InterlockedExchange(&c->result, 1);
+                return;
+            }
+            if (relay->relay != NULL) {
+                /* The socket is closed here; tell the listener thread it no
+                   longer owns it so it must not close it again. */
+                closesocket(c->socket);
+                InterlockedExchange(&c->result, 1);
+                pf_relay_release(relay->relay);
+                free(relay);
+                pf_ssh_channel_free(event->channel);
+                return;
+            }
+            free(relay);
+        }
+        pf_ssh_channel_free(event->channel);
+    } else if (event->channel != NULL) {
+        pf_ssh_channel_free(event->channel);
+    }
+    /* Failure or cancellation: the listener thread still owns the socket. */
+    InterlockedExchange(&c->result, -1);
+}
+
+/* 1 = queued, 0 = retry later (session not ready / queue full), -1 = drop. */
+static int local_submit(pf_forward_manager *m, local_conn *c)
+{
+    char host[sizeof(m->slots[0].rule.target_host)];
+    unsigned short port = 0;
+    int ok = 0;
+
+    EnterCriticalSection(&m->rules_lock);
+    if (c->slot >= 0 && (unsigned)c->slot < m->count) {
+        const forward_slot *slot = &m->slots[c->slot];
+
+        if (slot->enabled && slot->rule.kind == PF_RULE_LOCAL &&
+            slot->rule.remote_port != 0 && slot->rule.target_host[0] != '\0') {
+            snprintf(host, sizeof(host), "%s", slot->rule.target_host);
+            port = slot->rule.remote_port;
+            ok = 1;
+        }
+    }
+    LeaveCriticalSection(&m->rules_lock);
+    if (!ok)
+        return -1;
+    if (InterlockedCompareExchange(&m->local_retiring, 0, 0) != 0)
+        return 0;
+    if (pf_ssh_direct_open(m->ssh, host, port, c) != 0)
+        return 0;
+    c->pending = 1;
+    return 1;
+}
+
+static unsigned __stdcall local_thread(void *opaque)
+{
+    pf_forward_manager *m = opaque;
+
+    for (;;) {
+        fd_set readable;
+        struct timeval tv;
+        int ready;
+        int pending = 0;
+        local_conn **link;
+
+        if (WaitForSingleObject(m->local_stop, 0) == WAIT_OBJECT_0)
+            break;
+        FD_ZERO(&readable);
+        for (unsigned i = 0; i < m->local_listener_count; i++) {
+            FD_SET(m->local_listeners[i].socket, &readable);
+        }
+        for (local_conn *c = m->local_conns; c != NULL; c = c->next) {
+            if (c->pending)
+                pending = 1;
+        }
+        tv.tv_sec = 0;
+        tv.tv_usec = pending ? 5000 : 50000;
+        ready = select(0, &readable, NULL, NULL, &tv);
+        if (ready == SOCKET_ERROR && WSAGetLastError() != WSAEINTR)
+            break;
+
+        if (ready > 0) {
+            for (unsigned i = 0; i < m->local_listener_count; i++) {
+                if (!FD_ISSET(m->local_listeners[i].socket, &readable))
+                    continue;
+                for (;;) {
+                    u_long mode = 1;
+                    SOCKET s = accept(m->local_listeners[i].socket, NULL, NULL);
+                    local_conn *c;
+
+                    if (s == INVALID_SOCKET)
+                        break;
+                    if (m->local_count >= PF_LOCAL_CONNECTIONS) {
+                        closesocket(s);
+                        continue;
+                    }
+                    ioctlsocket(s, FIONBIO, &mode);
+                    c = calloc(1, sizeof(*c));
+                    if (c == NULL) {
+                        closesocket(s);
+                        continue;
+                    }
+                    c->token.kind = DIRECT_TOKEN_LOCAL;
+                    c->socket = s;
+                    c->slot = m->local_listeners[i].slot;
+                    c->deadline = GetTickCount() + PF_LOCAL_CONNECT_WAIT_MS;
+                    c->next = m->local_conns;
+                    m->local_conns = c;
+                    m->local_count++;
+                }
+            }
+        }
+
+        link = &m->local_conns;
+        while (*link != NULL) {
+            local_conn *c = *link;
+            int rc;
+
+            if (c->pending) {
+                LONG result = InterlockedCompareExchange(&c->result, 0, 0);
+
+                if (result == 0) {
+                    link = &c->next;
+                    continue;
+                }
+                *link = c->next;
+                if (result < 0)
+                    closesocket(c->socket);
+                free(c);
+                m->local_count--;
+                continue;
+            }
+            rc = local_submit(m, c);
+            if (rc < 0 ||
+                (rc == 0 &&
+                 (DWORD)(GetTickCount() - c->deadline) < 0x80000000u)) {
+                *link = c->next;
+                closesocket(c->socket);
+                free(c);
+                m->local_count--;
+                continue;
+            }
+            link = &c->next;
+        }
+    }
+    return 0;
+}
+
+static void local_listeners_close(pf_forward_manager *m)
+{
+    for (unsigned i = 0; i < m->local_listener_count; i++) {
+        if (m->local_listeners[i].socket != INVALID_SOCKET)
+            closesocket(m->local_listeners[i].socket);
+        m->local_listeners[i].socket = INVALID_SOCKET;
+    }
+    m->local_listener_count = 0;
+}
+
+/* The local thread is joined before this call. As with SOCKS, a token whose
+   cancellation timed out is retained until pf_ssh_stop() completes it. */
+static void local_conns_free(pf_forward_manager *m)
+{
+    local_conn **link = &m->local_conns;
+
+    while (*link != NULL) {
+        local_conn *c = *link;
+        LONG result = InterlockedCompareExchange(&c->result, 0, 0);
+
+        if (c->pending && result == 0) {
+            link = &c->next;
+            continue;
+        }
+        *link = c->next;
+        if (result <= 0)
+            closesocket(c->socket);
+        free(c);
+        m->local_count--;
+    }
+}
+
+/* Binds listeners for every enabled local row and starts the accept thread. */
+static int local_listener_start(pf_forward_manager *m,
+                                const pf_forward_rule *rules, unsigned count)
+{
+    m->local_listener_count = 0;
+    for (unsigned i = 0; i < count; i++) {
+        SOCKET s;
+        unsigned short port = rules[i].rule.local_port;
+
+        if (rules[i].rule.kind != PF_RULE_LOCAL || !rules[i].enabled)
+            continue;
+        s = local_listen(port);
+        if (s == INVALID_SOCKET) {
+            pf_log_write(PF_LOG_ERROR,
+                         "local forward: bind 127.0.0.1:%u failed (error %d)",
+                         (unsigned)port, WSAGetLastError());
+            local_listeners_close(m);
+            return -1;
+        }
+        m->local_listeners[m->local_listener_count].socket = s;
+        m->local_listeners[m->local_listener_count].slot = (int)i;
+        m->local_listeners[m->local_listener_count].port = port;
+        m->local_listener_count++;
+        InterlockedExchange(&m->slots[i].bound, (LONG)port);
+    }
+    if (m->local_listener_count == 0)
+        return 0;
+    m->local_thread = (HANDLE)_beginthreadex(NULL, 0, local_thread, m, 0, NULL);
+    if (m->local_thread == NULL) {
+        local_listeners_close(m);
+        for (unsigned i = 0; i < count; i++) {
+            if (rules[i].rule.kind == PF_RULE_LOCAL)
+                InterlockedExchange(&m->slots[i].bound, 0);
+        }
+        pf_log_write(PF_LOG_ERROR,
+                     "local forward: cannot start listener thread");
+        return -1;
+    }
+    for (unsigned i = 0; i < count; i++) {
+        if (rules[i].rule.kind == PF_RULE_LOCAL && rules[i].enabled) {
+            pf_log_write(PF_LOG_INFO,
+                         "local forward: 127.0.0.1:%u -> %s:%u",
+                         (unsigned)rules[i].rule.local_port,
+                         rules[i].rule.target_host,
+                         (unsigned)rules[i].rule.remote_port);
+        }
+    }
+    return 0;
+}
+
+/* Stops the listener and every handshaking client, then lets the SSH thread
+   cancel its in-flight direct opens before the client list is freed. */
+static void local_listener_stop(pf_forward_manager *m)
+{
+    InterlockedExchange(&m->local_retiring, 1);
+    if (m->local_thread != NULL) {
+        SetEvent(m->local_stop);
+        WaitForSingleObject(m->local_thread, INFINITE);
+        CloseHandle(m->local_thread);
+        m->local_thread = NULL;
+    }
+    ResetEvent(m->local_stop);
+    local_listeners_close(m);
+    if (m->ssh != NULL && m->local_count > 0 &&
+        pf_ssh_cancel_direct(m->ssh, 5000) != 0)
+        pf_log_write(PF_LOG_WARN,
+                     "local forward: in-flight direct opens did not cancel in time");
+    local_conns_free(m);
+    for (unsigned i = 0; i < m->count; i++) {
+        if (m->slots[i].rule.kind == PF_RULE_LOCAL)
+            InterlockedExchange(&m->slots[i].bound, 0);
+    }
+    InterlockedExchange(&m->local_retiring, 0);
 }
 
 static void session_closing(void *opaque)
@@ -653,7 +1000,12 @@ static void session_event(const pf_ssh_event *event, void *opaque)
     int enabled = 0;
 
     if (event->type == PF_SSH_EV_DIRECT) {
-        socks_complete(m, event);
+        direct_token *token = event->token;
+
+        if (token != NULL && token->kind == DIRECT_TOKEN_LOCAL)
+            local_complete(m, event);
+        else
+            socks_complete(m, event);
         return;
     }
     if (event->type == PF_SSH_EV_FORWARD_BOUND) {
@@ -710,18 +1062,38 @@ static int validate_rules(const pf_rule *rules, unsigned count)
     if (count > PF_CONFIG_MAX_RULES || (count != 0 && rules == NULL))
         return -1;
     for (unsigned i = 0; i < count; i++) {
+        int client_listener = 1;
+
         if (rules[i].kind == PF_RULE_SOCKS) {
             if (socks || rules[i].local_port == 0)
                 return -1;
             socks = 1;
-            continue;
-        }
-        if (rules[i].kind != PF_RULE_FORWARD || rules[i].local_port == 0)
+        } else if (rules[i].kind == PF_RULE_FORWARD) {
+            /* remote_port 0 asks the server for an ephemeral listener. */
+            if (rules[i].local_port == 0)
+                return -1;
+            client_listener = 0;
+        } else if (rules[i].kind == PF_RULE_LOCAL) {
+            if (rules[i].remote_port == 0 || rules[i].local_port == 0 ||
+                rules[i].target_host[0] == '\0')
+                return -1;
+            for (const char *p = rules[i].target_host; *p != '\0'; p++) {
+                if ((unsigned char)*p < 0x21 || (unsigned char)*p == 0x7F)
+                    return -1;
+            }
+        } else {
             return -1;
+        }
         for (unsigned j = 0; j < i; j++) {
-            if (rules[j].kind == PF_RULE_FORWARD &&
+            int j_client = rules[j].kind != PF_RULE_FORWARD;
+
+            if (!client_listener && !j_client &&
                 rules[i].remote_port != 0 &&
                 rules[i].remote_port == rules[j].remote_port)
+                return -1;
+            /* Local listeners and SOCKS share the client machine's ports. */
+            if (client_listener && j_client &&
+                rules[i].local_port == rules[j].local_port)
                 return -1;
         }
     }
@@ -741,7 +1113,7 @@ static void build_table(const pf_forward_rule *rules, unsigned count,
             *socks_slot = i;
             continue;
         }
-        if (!rules[i].enabled)
+        if (rules[i].rule.kind != PF_RULE_FORWARD || !rules[i].enabled)
             continue;
         memset(&forwards[*forward_count], 0, sizeof(forwards[*forward_count]));
         strcpy(forwards[*forward_count].address, remote_bind);
@@ -804,9 +1176,10 @@ int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
 
     m->initialized = CreateEventW(NULL, TRUE, FALSE, NULL);
     m->socks_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    m->local_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     /* pf_iocp_start() owns WSAStartup; the listener needs it first. */
     if (m->initialized == NULL || m->socks_stop == NULL ||
-        pf_iocp_start(&m->iocp) != 0)
+        m->local_stop == NULL || pf_iocp_start(&m->iocp) != 0)
         goto fail;
     if (socks_port != 0) {
         m->socks_listener = socks_listen(socks_bind, (unsigned short)socks_port);
@@ -837,6 +1210,8 @@ int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
         if (m->socks_thread == NULL)
             goto fail;
     }
+    if (local_listener_start(m, initial, count) != 0)
+        goto fail;
     *out = m;
     return 0;
 fail:
@@ -866,9 +1241,20 @@ void pf_forward_stop(pf_forward_manager *m)
     }
     socks_listener_close(m);
     InterlockedExchange(&m->socks_port, 0);
+    /* Join the local listener before pf_ssh_stop() can free the session its
+       direct-open requests point at. */
+    InterlockedExchange(&m->local_retiring, 1);
+    if (m->local_thread != NULL) {
+        SetEvent(m->local_stop);
+        WaitForSingleObject(m->local_thread, INFINITE);
+        CloseHandle(m->local_thread);
+        m->local_thread = NULL;
+    }
+    local_listeners_close(m);
     if (m->ssh != NULL)
         pf_ssh_stop(m->ssh);
     socks_conns_free(m);
+    local_conns_free(m);
     if (m->iocp != NULL)
         pf_iocp_stop(m->iocp);
     c = m->channels;
@@ -884,6 +1270,8 @@ void pf_forward_stop(pf_forward_manager *m)
         CloseHandle(m->initialized);
     if (m->socks_stop != NULL)
         CloseHandle(m->socks_stop);
+    if (m->local_stop != NULL)
+        CloseHandle(m->local_stop);
     DeleteCriticalSection(&m->rules_lock);
     free(m);
 }
@@ -968,6 +1356,7 @@ static int validate_rows(const pf_forward_rule *rules, unsigned count)
 {
     pf_rule plain[PF_CONFIG_MAX_RULES];
 
+    memset(plain, 0, sizeof(plain));
     if (count > PF_CONFIG_MAX_RULES || (count != 0 && rules == NULL))
         return -1;
     for (unsigned i = 0; i < count; i++)
@@ -981,6 +1370,7 @@ static int row_equals(const pf_forward_rule *rules, unsigned index,
     return rules[index].rule.kind == slot->rule.kind &&
            rules[index].rule.remote_port == slot->rule.remote_port &&
            rules[index].rule.local_port == slot->rule.local_port &&
+           strcmp(rules[index].rule.target_host, slot->rule.target_host) == 0 &&
            (rules[index].enabled != 0) == (slot->enabled != 0);
 }
 
@@ -1033,8 +1423,11 @@ int pf_forward_apply_rules(pf_forward_manager *m,
     unsigned old_socks;
     unsigned old_count;
     unsigned old_forward_count;
+    unsigned new_local_slots[PF_CONFIG_MAX_RULES];
+    unsigned new_local_count = 0;
     int forward_changed;
     int socks_changed;
+    int local_changed;
     int new_socks_enabled;
 
     if (m == NULL || remote_bind == NULL)
@@ -1048,11 +1441,27 @@ int pf_forward_apply_rules(pf_forward_manager *m,
     build_table(rules, count, remote_bind, forwards, &forward_count,
                 forward_index, &new_socks);
     new_socks_enabled = new_socks != PF_NO_SLOT && rules[new_socks].enabled;
+    for (unsigned i = 0; i < count; i++) {
+        if (rules[i].rule.kind == PF_RULE_LOCAL && rules[i].enabled)
+            new_local_slots[new_local_count++] = i;
+    }
 
     EnterCriticalSection(&m->rules_lock);
     old_count = m->count;
     old_forward_count = m->forward_count;
     old_socks = (unsigned)m->socks_slot;
+
+    local_changed = new_local_count != m->local_listener_count;
+    if (!local_changed) {
+        for (unsigned k = 0; k < new_local_count; k++) {
+            if ((unsigned)m->local_listeners[k].slot != new_local_slots[k] ||
+                m->local_listeners[k].port !=
+                    rules[new_local_slots[k]].rule.local_port) {
+                local_changed = 1;
+                break;
+            }
+        }
+    }
 
     forward_changed = strcmp(remote_bind, m->remote_bind) != 0 ||
                       forward_count != old_forward_count;
@@ -1084,9 +1493,17 @@ int pf_forward_apply_rules(pf_forward_manager *m,
         if (i >= old_count || !row_equals(rules, i, &m->slots[i])) {
             if (i < old_count &&
                 rules[i].rule.kind == m->slots[i].rule.kind &&
-                rules[i].rule.remote_port == m->slots[i].rule.remote_port &&
-                (rules[i].enabled != 0) == (m->slots[i].enabled != 0))
-                keep_bound = 1; /* only the local target changed */
+                (rules[i].enabled != 0) == (m->slots[i].enabled != 0)) {
+                /* Only the target changed: the listener stays up.
+                   A remote->local row listens on the remote port; a
+                   local->remote row listens on the loopback local port. */
+                if (rules[i].rule.kind == PF_RULE_LOCAL)
+                    keep_bound = rules[i].rule.local_port ==
+                                 m->slots[i].rule.local_port;
+                else
+                    keep_bound = rules[i].rule.remote_port ==
+                                 m->slots[i].rule.remote_port;
+            }
             slot_reset(&m->slots[i], keep_bound);
         }
         m->slots[i].rule = rules[i].rule;
@@ -1154,6 +1571,12 @@ int pf_forward_apply_rules(pf_forward_manager *m,
             pf_log_write(PF_LOG_INFO, "socks: listening on %s:%u",
                          m->socks_bind, (unsigned)port);
         }
+    }
+
+    if (local_changed) {
+        local_listener_stop(m);
+        if (local_listener_start(m, rules, count) != 0)
+            return -1;
     }
     return 0;
 }

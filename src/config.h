@@ -14,7 +14,9 @@
  *
  *   - ConfigVersion=2 is written;
  *   - the password moves to DPAPI (SSHPassEnc), the RC4 key is dropped;
- *   - RemotePortN="" still means "SOCKS5 on LocalPortN", exactly as before.
+ *   - RemotePortN="" still means "SOCKS5 on LocalPortN", exactly as before;
+ *   - ForwardModeN=local plus TargetHostN marks a local->remote rule, while
+ *     files without ForwardModeN keep their original remote->local meaning.
  *
  * Rules are loaded until the first missing RemotePortN/LocalPortN pair.
  */
@@ -24,8 +26,9 @@
 #define PF_CONFIG_MAX_RULES   64
 
 typedef enum {
-    PF_RULE_FORWARD = 0, /* remote_port on the server -> 127.0.0.1:local_port */
-    PF_RULE_SOCKS   = 1  /* SOCKS5 listener on local_port */
+    PF_RULE_FORWARD = 0, /* server remote_port -> 127.0.0.1:local_port */
+    PF_RULE_SOCKS   = 1, /* SOCKS5 listener on local_port */
+    PF_RULE_LOCAL   = 2  /* 127.0.0.1:local_port -> target_host:remote_port */
 } pf_rule_kind;
 
 typedef enum {
@@ -35,8 +38,9 @@ typedef enum {
 
 typedef struct {
     pf_rule_kind kind;
-    unsigned short remote_port; /* unused for PF_RULE_SOCKS */
-    unsigned short local_port;
+    unsigned short remote_port; /* forward: server listen; local: target port */
+    unsigned short local_port;  /* forward: target; local/socks: listen port */
+    char target_host[256];      /* PF_RULE_LOCAL only, UTF-8 */
 } pf_rule;
 
 typedef struct {
@@ -85,10 +89,14 @@ int pf_config_default_path(wchar_t *dst, size_t dst_cch);
 
 /*
  * Adds a rule. Returns 0 on success, -1 if the table is full or the rule is
- * invalid (forward rules need both ports; SOCKS needs local_port).
+ * invalid (forward/local rules need both ports; SOCKS needs local_port).
+ * target_host is used only by PF_RULE_LOCAL and defaults to "127.0.0.1".
  */
 int pf_config_add_rule(pf_config *cfg, pf_rule_kind kind,
                        unsigned short remote_port, unsigned short local_port);
+int pf_config_add_rule_ex(pf_config *cfg, pf_rule_kind kind,
+                          unsigned short remote_port, unsigned short local_port,
+                          const char *target_host);
 
 int pf_config_remove_rule(pf_config *cfg, int index);
 

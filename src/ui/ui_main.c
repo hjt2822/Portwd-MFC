@@ -49,6 +49,7 @@ typedef enum {
     HIT_SET_THEME2,
     HIT_PAGE_FORWARD,
     HIT_RULE_TAB_FORWARD,
+    HIT_RULE_TAB_LOCAL,
     HIT_RULE_TAB_SOCKS,
     HIT_RULE_TAB_TERM,
     HIT_PAGE_SFTP,
@@ -139,6 +140,8 @@ static int g_term_cursor_on;
 static WCHAR g_term_high_surrogate;
 static int g_term_scroll;
 static int g_term_visible;
+static RECT g_term_scroll_track, g_term_scroll_thumb;
+static int g_term_scroll_drag, g_term_scroll_grab;
 static int g_term_selecting, g_term_selected;
 static int g_term_anchor_row, g_term_anchor_col, g_term_end_row, g_term_end_col;
 static RECT g_term_view_rect;
@@ -200,6 +203,7 @@ static int g_hit_count;
    the last rule command was submitted; a newer sequence clears "applying". */
 static int g_rule_tab;
 static int g_last_rule_tab;
+static int g_forward_dir; /* 0 = remote->local, 1 = local->remote */
 static int g_rule_scroll;
 static int g_rule_visible;
 static int g_hover_index = -1;
@@ -217,7 +221,8 @@ static int g_rule_dialog_hover_index;
 static int g_rule_dialog_pressed;
 static wchar_t g_rule_dlg_remote[8];
 static wchar_t g_rule_dlg_local[8];
-static int g_rule_dlg_caret[2];
+static wchar_t g_rule_dlg_target[256];
+static int g_rule_dlg_caret[3];
 static wchar_t g_rule_dlg_error[160];
 static int g_rule_dlg_caret_on;
 static pf_hit g_rule_dlg_hits[32];
@@ -1781,17 +1786,28 @@ static int rule_kind_count(pf_rule_kind kind)
     return count;
 }
 
+static int forward_local_page(void)
+{
+    return g_rule_tab == 0 && g_forward_dir != 0;
+}
+
 static int rule_filtered_count(void)
 {
     if (g_rule_tab == 2)
         return 0;
-    return rule_kind_count(g_rule_tab ? PF_RULE_SOCKS : PF_RULE_FORWARD);
+    if (g_rule_tab == 1)
+        return rule_kind_count(PF_RULE_SOCKS);
+    return rule_kind_count(forward_local_page() ? PF_RULE_LOCAL
+                                                : PF_RULE_FORWARD);
 }
 
 /* Visible (filtered) index -> full rule index. */
 static int rule_filtered_index(int visible)
 {
-    pf_rule_kind kind = g_rule_tab ? PF_RULE_SOCKS : PF_RULE_FORWARD;
+    pf_rule_kind kind = g_rule_tab == 1
+                            ? PF_RULE_SOCKS
+                            : (forward_local_page() ? PF_RULE_LOCAL
+                                                    : PF_RULE_FORWARD);
     int seen = 0;
 
     if (g_rule_tab == 2)
@@ -1931,22 +1947,33 @@ static void rule_row_state(const pf_app_rule *row, const wchar_t **label,
     }
 }
 
-static void draw_mode_chip(HDC dc, RECT cell, int socks, int dim)
+static void draw_mode_chip(HDC dc, RECT cell, int mode, int dim)
 {
     RECT chip = cell;
-    wchar_t text[16];
+    const wchar_t *label;
+    COLORREF color;
+    int width;
 
+    if (mode == 1) {
+        label = L"SOCKS5";
+        color = pf_theme_cur.cyan;
+        width = pf_ui_px(58);
+    } else if (mode == 2) {
+        label = L"本地转发";
+        color = pf_theme_cur.cyan;
+        width = pf_ui_px(64);
+    } else {
+        label = L"TCP 转发";
+        color = pf_theme_cur.lime;
+        width = pf_ui_px(64);
+    }
     chip.left += pf_ui_px(4);
-    chip.right = chip.left + pf_ui_px(socks ? 58 : 64);
+    chip.right = chip.left + width;
     chip.top += pf_ui_px(12);
     chip.bottom = chip.top + pf_ui_px(20);
     pf_ui_round(dc, chip, pf_ui_px(5), pf_theme_cur.chip_bg, pf_theme_cur.line);
-    _snwprintf(text, 16, L"%ls", socks ? L"SOCKS5" : L"TCP 转发");
-    text[15] = L'\0';
-    pf_ui_text(dc, pf_theme_cur.mono_small,
-               dim ? pf_theme_cur.faint
-                   : (socks ? pf_theme_cur.cyan : pf_theme_cur.lime),
-               text, chip,
+    pf_ui_text(dc, pf_theme_cur.mono_small, dim ? pf_theme_cur.faint : color,
+               label, chip,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
@@ -2040,6 +2067,10 @@ static void ui_rule_delete(int index)
     if (row.rule.kind == PF_RULE_SOCKS)
         _snwprintf(text, 200, L"已删除 SOCKS5 规则 · 127.0.0.1:%u",
                    (unsigned)row.rule.local_port);
+    else if (row.rule.kind == PF_RULE_LOCAL)
+        _snwprintf(text, 200, L"已删除本地转发 · 本机 %u → 目标 %u",
+                   (unsigned)row.rule.local_port,
+                   (unsigned)row.rule.remote_port);
     else
         _snwprintf(text, 200, L"已删除规则 · %u → %u",
                    (unsigned)row.rule.remote_port,
@@ -2078,6 +2109,7 @@ enum {
     DLG_HIT_CLOSE,
     DLG_HIT_REMOTE,
     DLG_HIT_LOCAL,
+    DLG_HIT_HOST,
     DLG_HIT_PRESET_R,
     DLG_HIT_PRESET_L,
     DLG_HIT_CANCEL,
@@ -2086,6 +2118,7 @@ enum {
 
 typedef struct {
     RECT close;
+    RECT host_input;
     RECT remote_input;
     RECT local_input;
     RECT preset_r[5];
@@ -2171,7 +2204,21 @@ static rule_dialog_layout dlg_layout(HWND window)
              right, pf_ui_px(16) + pf_ui_px(26));
 
     y = pf_ui_px(56);
-    if (g_rule_tab == 0) {
+    if (g_rule_tab == 0 && g_forward_dir) {
+        rect_set(&out.host_input, left, y + label_h, right,
+                 y + label_h + input_h);
+        y = out.host_input.bottom + pf_ui_px(16);
+
+        rect_set(&out.remote_input, left, y + label_h, right,
+                 y + label_h + input_h);
+        for (i = 0; i < 5; i++) {
+            rect_set(&out.preset_r[i], left + i * (chip + gap),
+                     out.remote_input.bottom + pf_ui_px(6),
+                     left + i * (chip + gap) + chip,
+                     out.remote_input.bottom + pf_ui_px(6) + preset_h);
+        }
+        y = out.remote_input.bottom + pf_ui_px(6) + preset_h + pf_ui_px(16);
+    } else if (g_rule_tab == 0) {
         rect_set(&out.remote_input, left, y + label_h, right,
                  y + label_h + input_h);
         for (i = 0; i < 5; i++) {
@@ -2209,23 +2256,59 @@ static rule_dialog_layout dlg_layout(HWND window)
     return out;
 }
 
+static int dlg_local_page(void)
+{
+    return g_rule_tab == 0 && g_forward_dir != 0;
+}
+
 static wchar_t *dlg_field_text(int field)
 {
+    if (g_rule_tab == 1)
+        return g_rule_dlg_local;
+    if (dlg_local_page()) {
+        if (field == 0)
+            return g_rule_dlg_target;
+        return field == 1 ? g_rule_dlg_remote : g_rule_dlg_local;
+    }
     return field == 0 ? g_rule_dlg_remote : g_rule_dlg_local;
 }
 
 static int *dlg_field_caret(int field)
 {
-    return field == 0 ? &g_rule_dlg_caret[0] : &g_rule_dlg_caret[1];
+    if (g_rule_tab == 1)
+        return &g_rule_dlg_caret[2];
+    if (dlg_local_page())
+        return &g_rule_dlg_caret[field < 0 ? 0 : (field > 2 ? 2 : field)];
+    if (field == 0)
+        return &g_rule_dlg_caret[1];
+    return &g_rule_dlg_caret[2];
 }
 
 static int dlg_active_field(void)
 {
     if (g_rule_tab == 1)
-        return 1;
+        return 0;
+    if (dlg_local_page())
+        return g_rule_dialog_focus < 0
+                   ? 0
+                   : (g_rule_dialog_focus > 2 ? 2 : g_rule_dialog_focus);
     if (g_rule_dialog_focus < 0 || g_rule_dialog_focus > 1)
         return 0;
     return g_rule_dialog_focus;
+}
+
+/* Field index used by a click, independent of the per-mode storage slots. */
+static int dlg_click_field(int id)
+{
+    if (g_rule_tab == 1)
+        return 0;
+    if (id == DLG_HIT_HOST)
+        return 0;
+    if (id == DLG_HIT_REMOTE)
+        return dlg_local_page() ? 1 : 0;
+    if (id == DLG_HIT_LOCAL)
+        return dlg_local_page() ? 2 : 1;
+    return -1;
 }
 
 static void dlg_set_error(const wchar_t *text)
@@ -2263,13 +2346,15 @@ static void dlg_draw_field(HDC dc, RECT rc, const wchar_t *text, int focused,
     pf_ui_text(dc, pf_theme_cur.mono, pf_theme_cur.text, text, text_rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     if (focused && g_rule_dlg_caret_on) {
-        wchar_t prefix[8];
-        int limit = caret < 7 ? caret : 7;
+        wchar_t prefix[256];
+        int limit = caret < 255 ? caret : 255;
 
         memcpy(prefix, text, (size_t)limit * sizeof(wchar_t));
         prefix[limit] = L'\0';
         x = rc.left + pf_ui_px(11) +
             pf_ui_text_width(dc, pf_theme_cur.mono, prefix);
+        if (x > rc.right - pf_ui_px(3))
+            x = rc.right - pf_ui_px(3);
         {
             HPEN pen = CreatePen(PS_SOLID, pf_ui_px(1), pf_theme_cur.lime);
             HGDIOBJ old = SelectObject(dc, pen);
@@ -2320,8 +2405,11 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
     rect_set(&title, pf_ui_px(22), pf_ui_px(16), pf_ui_px(300),
              pf_ui_px(44));
     pf_ui_text(buffer.dc, pf_theme_cur.body_semi, pf_theme_cur.text,
-               g_rule_tab == 0 ? L"新建端口转发规则" : L"新建 SOCKS5 代理", title,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+               dlg_local_page()
+                   ? L"新建本地转发规则"
+                   : (g_rule_tab == 0 ? L"新建端口转发规则"
+                                      : L"新建 SOCKS5 代理"),
+               title, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     rc = layout.close;
     pf_ui_round(buffer.dc, rc, pf_ui_px(5),
@@ -2332,9 +2420,33 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
     pf_ui_text(buffer.dc, pf_theme_cur.body, pf_theme_cur.muted, L"×", rc,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    if (g_rule_tab == 0) {
-        rect_set(&label, pf_ui_px(22), pf_ui_px(56), pf_ui_px(300),
-                 pf_ui_px(56) + pf_ui_px(16));
+    if (dlg_local_page()) {
+        rect_set(&label, pf_ui_px(22), layout.host_input.top - pf_ui_px(16),
+                 pf_ui_px(420), layout.host_input.top);
+        pf_ui_text(buffer.dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+                   L"目标主机 · 由服务器侧解析连接", label,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        dlg_draw_field(buffer.dc, layout.host_input, g_rule_dlg_target,
+                       field == 0, L"例如 10.0.0.8");
+        dlg_hit_add(DLG_HIT_HOST, layout.host_input, -1);
+
+        rect_set(&label, pf_ui_px(22), layout.remote_input.top - pf_ui_px(16),
+                 pf_ui_px(420), layout.remote_input.top);
+        pf_ui_text(buffer.dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+                   L"目标端口 · 远程服务", label,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        dlg_draw_field(buffer.dc, layout.remote_input, g_rule_dlg_remote,
+                       field == 1, L"例如 80");
+        dlg_hit_add(DLG_HIT_REMOTE, layout.remote_input, -1);
+        for (int i = 0; i < 5; i++) {
+            dlg_draw_preset(buffer.dc, layout.preset_r[i], preset_r[i],
+                            g_rule_dialog_hover == DLG_HIT_PRESET_R &&
+                                g_rule_dialog_hover_index == i);
+            dlg_hit_add(DLG_HIT_PRESET_R, layout.preset_r[i], i);
+        }
+    } else if (g_rule_tab == 0) {
+        rect_set(&label, pf_ui_px(22), layout.remote_input.top - pf_ui_px(16),
+                 pf_ui_px(420), layout.remote_input.top);
         pf_ui_text(buffer.dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
                    L"远程端口 · 服务器监听 0.0.0.0", label,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -2369,18 +2481,17 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
                        DT_NOPREFIX);
     }
 
-    rect_set(&label, pf_ui_px(22),
-             g_rule_tab == 0 ? layout.preset_r[0].bottom + pf_ui_px(16)
-                             : layout.info.bottom + pf_ui_px(16),
-             pf_ui_px(300),
-             (g_rule_tab == 0 ? layout.preset_r[0].bottom + pf_ui_px(16)
-                              : layout.info.bottom + pf_ui_px(16)) +
-                 pf_ui_px(16));
+    rect_set(&label, pf_ui_px(22), layout.local_input.top - pf_ui_px(16),
+             pf_ui_px(420), layout.local_input.top);
     pf_ui_text(buffer.dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
-               L"本地端口 · 目标 127.0.0.1", label,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+               dlg_local_page() ? L"本机监听端口 · 仅绑定 127.0.0.1"
+                                : L"本地端口 · 目标 127.0.0.1",
+               label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     dlg_draw_field(buffer.dc, layout.local_input, g_rule_dlg_local,
-                   field == 1, L"例如 8080");
+                   field == (g_rule_tab == 1
+                                 ? 0
+                                 : (dlg_local_page() ? 2 : 1)),
+                   L"例如 8080");
     dlg_hit_add(DLG_HIT_LOCAL, layout.local_input, -1);
     for (int i = 0; i < 4; i++) {
         dlg_draw_preset(buffer.dc, layout.preset_l[i], preset_l[i],
@@ -2407,7 +2518,12 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
         pf_ui_text(buffer.dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
                    L"规则预览", pv_title,
                    DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-        if (g_rule_tab == 0)
+        if (dlg_local_page())
+            _snwprintf(preview, 160, L"127.0.0.1:%ls  →  %ls:%ls",
+                       g_rule_dlg_local[0] ? g_rule_dlg_local : L"?",
+                       g_rule_dlg_target[0] ? g_rule_dlg_target : L"?",
+                       g_rule_dlg_remote[0] ? g_rule_dlg_remote : L"?");
+        else if (g_rule_tab == 0)
             _snwprintf(preview, 160, L"0.0.0.0:%ls  →  127.0.0.1:%ls",
                        g_rule_dlg_remote[0] ? g_rule_dlg_remote : L"?",
                        g_rule_dlg_local[0] ? g_rule_dlg_local : L"?");
@@ -2473,7 +2589,11 @@ static void rule_dialog_submit(void)
 {
     unsigned short remote = 0;
     unsigned short local = 0;
-    pf_rule_kind kind = g_rule_tab == 0 ? PF_RULE_FORWARD : PF_RULE_SOCKS;
+    pf_rule_kind kind = g_rule_tab == 1
+                            ? PF_RULE_SOCKS
+                            : (dlg_local_page() ? PF_RULE_LOCAL
+                                                : PF_RULE_FORWARD);
+    char target[sizeof(((pf_rule *)0)->target_host)] = "";
 
     if (g_rule_pending)
         return;
@@ -2481,7 +2601,7 @@ static void rule_dialog_submit(void)
         dlg_set_error(L"最多支持 64 条规则");
         return;
     }
-    if (g_rule_tab == 0) {
+    if (kind == PF_RULE_FORWARD) {
         if (dlg_parse_port(g_rule_dlg_remote, &remote) != 0) {
             dlg_set_error(L"远程端口需为 1–65535 的整数");
             return;
@@ -2493,16 +2613,46 @@ static void rule_dialog_submit(void)
                 return;
             }
         }
+    } else if (kind == PF_RULE_LOCAL) {
+        int n;
+
+        if (g_rule_dlg_target[0] == L'\0') {
+            dlg_set_error(L"请填写目标主机");
+            return;
+        }
+        n = WideCharToMultiByte(CP_UTF8, 0, g_rule_dlg_target, -1, target,
+                                (int)sizeof(target), NULL, NULL);
+        if (n <= 0) {
+            dlg_set_error(L"目标主机无法转换为 UTF-8");
+            return;
+        }
+        if (dlg_parse_port(g_rule_dlg_remote, &remote) != 0) {
+            dlg_set_error(L"目标端口需为 1–65535 的整数");
+            return;
+        }
     } else if (rule_kind_count(PF_RULE_SOCKS) >= 1) {
         dlg_set_error(L"只能创建一条 SOCKS5 规则");
         return;
     }
     if (dlg_parse_port(g_rule_dlg_local, &local) != 0) {
-        dlg_set_error(L"本地端口需为 1–65535 的整数");
+        dlg_set_error(kind == PF_RULE_LOCAL
+                          ? L"本机监听端口需为 1–65535 的整数"
+                          : L"本地端口需为 1–65535 的整数");
         return;
     }
+    if (kind == PF_RULE_LOCAL) {
+        for (int i = 0; i < g_snap.rule_total && i < PF_CONFIG_MAX_RULES; i++) {
+            if ((g_snap.rules[i].rule.kind == PF_RULE_LOCAL ||
+                 g_snap.rules[i].rule.kind == PF_RULE_SOCKS) &&
+                g_snap.rules[i].rule.local_port == local) {
+                dlg_set_error(L"该本机端口已有监听规则");
+                return;
+            }
+        }
+    }
 
-    if (pf_app_add_rule(kind, remote, local) != 0) {
+    if (pf_app_add_rule_ex(kind, remote, local,
+                           kind == PF_RULE_LOCAL ? target : NULL) != 0) {
         dlg_set_error(L"请求未能提交，请稍后重试");
         return;
     }
@@ -2522,8 +2672,13 @@ static void rule_dialog_accept_char(wchar_t ch)
     int *caret = dlg_field_caret(field);
     int length = (int)wcslen(text);
 
-    if (ch < L'0' || ch > L'9' || length >= 5)
+    if (dlg_local_page() && field == 0) {
+        /* Target host: printable ASCII, no spaces or control characters. */
+        if (ch <= L' ' || ch >= 0x7F || length >= 255)
+            return;
+    } else if (ch < L'0' || ch > L'9' || length >= 5) {
         return;
+    }
     if (*caret > length)
         *caret = length;
     memmove(&text[*caret + 1], &text[*caret],
@@ -2549,11 +2704,15 @@ static void rule_dialog_key(int vk)
         rule_dialog_submit();
         return;
     }
-    if (vk == VK_TAB && g_rule_tab == 0) {
-        g_rule_dialog_focus = field == 0 ? 1 : 0;
-        *dlg_field_caret(g_rule_dialog_focus) =
-            (int)wcslen(dlg_field_text(g_rule_dialog_focus));
-        InvalidateRect(g_rule_dialog, NULL, FALSE);
+    if (vk == VK_TAB) {
+        int max = dlg_local_page() ? 2 : (g_rule_tab == 1 ? 0 : 1);
+
+        if (max > 0) {
+            g_rule_dialog_focus = field >= max ? 0 : field + 1;
+            *dlg_field_caret(g_rule_dialog_focus) =
+                (int)wcslen(dlg_field_text(g_rule_dialog_focus));
+            InvalidateRect(g_rule_dialog, NULL, FALSE);
+        }
         return;
     }
     if (*caret > length)
@@ -2592,9 +2751,10 @@ static void rule_dialog_click(int id, int index)
     case DLG_HIT_CANCEL:
         DestroyWindow(g_rule_dialog);
         break;
+    case DLG_HIT_HOST:
     case DLG_HIT_REMOTE:
     case DLG_HIT_LOCAL:
-        g_rule_dialog_focus = id == DLG_HIT_REMOTE ? 0 : 1;
+        g_rule_dialog_focus = dlg_click_field(id);
         g_rule_dialog_focus = dlg_active_field();
         *dlg_field_caret(g_rule_dialog_focus) =
             (int)wcslen(dlg_field_text(g_rule_dialog_focus));
@@ -2604,9 +2764,9 @@ static void rule_dialog_click(int id, int index)
         if (index >= 0 && index < 5) {
             static const wchar_t *presets[5] = {L"443", L"8080", L"53", L"80",
                                                L"8000"};
-            g_rule_dialog_focus = 0;
+            g_rule_dialog_focus = dlg_local_page() ? 1 : 0;
             wcscpy(g_rule_dlg_remote, presets[index]);
-            g_rule_dlg_caret[0] = (int)wcslen(g_rule_dlg_remote);
+            g_rule_dlg_caret[1] = (int)wcslen(g_rule_dlg_remote);
             dlg_clear_error();
             InvalidateRect(g_rule_dialog, NULL, FALSE);
         }
@@ -2615,9 +2775,9 @@ static void rule_dialog_click(int id, int index)
         if (index >= 0 && index < 4) {
             static const wchar_t *presets[4] = {L"443", L"8080", L"1080",
                                                L"8090"};
-            g_rule_dialog_focus = 1;
+            g_rule_dialog_focus = dlg_local_page() ? 2 : 1;
             wcscpy(g_rule_dlg_local, presets[index]);
-            g_rule_dlg_caret[1] = (int)wcslen(g_rule_dlg_local);
+            g_rule_dlg_caret[2] = (int)wcslen(g_rule_dlg_local);
             dlg_clear_error();
             InvalidateRect(g_rule_dialog, NULL, FALSE);
         }
@@ -2686,11 +2846,12 @@ static LRESULT CALLBACK rule_dialog_proc(HWND window, UINT message,
         pt.y = GET_Y_LPARAM(lparam);
         id = dlg_hit_find(pt.x, pt.y, &index);
         g_rule_dialog_pressed = id;
-        if (id == DLG_HIT_REMOTE || id == DLG_HIT_LOCAL)
-            g_rule_dialog_focus = id == DLG_HIT_REMOTE ? 0 : 1;
-        g_rule_dialog_focus = dlg_active_field();
-        *dlg_field_caret(g_rule_dialog_focus) =
-            (int)wcslen(dlg_field_text(g_rule_dialog_focus));
+        if (id == DLG_HIT_HOST || id == DLG_HIT_REMOTE || id == DLG_HIT_LOCAL) {
+            g_rule_dialog_focus = dlg_click_field(id);
+            g_rule_dialog_focus = dlg_active_field();
+            *dlg_field_caret(g_rule_dialog_focus) =
+                (int)wcslen(dlg_field_text(g_rule_dialog_focus));
+        }
         InvalidateRect(window, NULL, FALSE);
         return 0;
     }
@@ -2711,7 +2872,9 @@ static LRESULT CALLBACK rule_dialog_proc(HWND window, UINT message,
         return 0;
     }
     case WM_CHAR:
-        if (wparam >= L'0' && wparam <= L'9')
+        if ((wparam >= L'0' && wparam <= L'9') ||
+            (dlg_local_page() && dlg_active_field() == 0 && wparam > L' ' &&
+             wparam < 0x7F))
             rule_dialog_accept_char((wchar_t)wparam);
         return 0;
     case WM_KEYDOWN:
@@ -2740,7 +2903,8 @@ static void ui_rule_dialog_open(void)
     RECT main_rc;
     MSG msg;
     int width = pf_ui_px(460);
-    int height = pf_ui_px(380);
+    int height =
+        pf_ui_px(g_rule_tab == 0 && g_forward_dir ? 500 : 380);
     int x;
     int y;
 
@@ -2756,10 +2920,12 @@ static void ui_rule_dialog_open(void)
 
     g_rule_dlg_remote[0] = L'\0';
     g_rule_dlg_local[0] = L'\0';
+    g_rule_dlg_target[0] = L'\0';
     g_rule_dlg_caret[0] = 0;
     g_rule_dlg_caret[1] = 0;
+    g_rule_dlg_caret[2] = 0;
     g_rule_dlg_error[0] = L'\0';
-    g_rule_dialog_focus = g_rule_tab == 0 ? 0 : 1;
+    g_rule_dialog_focus = 0;
     g_rule_dialog_hover = DLG_HIT_NONE;
     g_rule_dialog_pressed = DLG_HIT_NONE;
     g_rule_dlg_caret_on = 1;
@@ -3424,6 +3590,13 @@ static void ui_click_release(pf_hit_id id)
         break;
     case HIT_RULE_TAB_FORWARD:
         g_rule_tab = 0;
+        g_forward_dir = 0;
+        g_last_rule_tab = 0;
+        g_rule_scroll = 0;
+        break;
+    case HIT_RULE_TAB_LOCAL:
+        g_rule_tab = 0;
+        g_forward_dir = 1;
         g_last_rule_tab = 0;
         g_rule_scroll = 0;
         break;
@@ -3487,7 +3660,8 @@ static void ui_click_release(pf_hit_id id)
 
 static int hit_in_rules(pf_hit_id id)
 {
-    return id == HIT_RULE_TAB_FORWARD || id == HIT_RULE_TAB_SOCKS ||
+    return id == HIT_RULE_TAB_FORWARD || id == HIT_RULE_TAB_LOCAL ||
+           id == HIT_RULE_TAB_SOCKS ||
            id == HIT_RULE_TAB_TERM || id == HIT_RULE_ADD ||
            id == HIT_RULE_TOGGLE || id == HIT_RULE_DELETE ||
            id == HIT_TERM_CMD || id == HIT_TERM_CONNECTION ||
@@ -3499,6 +3673,19 @@ static int hit_in_console(pf_hit_id id)
 {
     return id == HIT_LOG_FILTER || id == HIT_LOG_AUTOSCROLL ||
            id == HIT_LOG_CLEAR;
+}
+
+static void ui_terminal_scroll_to(int offset)
+{
+    pf_terminal_info info;
+    int maximum = g_terminal ? pf_terminal_scrollback_count(g_terminal) : 0;
+    if (g_terminal && pf_terminal_get_info(g_terminal, &info) == 0 && info.alternate_screen)
+        maximum = 0;
+    if (offset < 0) offset = 0;
+    if (offset > maximum) offset = maximum;
+    g_term_scroll = offset;
+    pf_terminal_set_scrollback_offset(g_terminal, offset);
+    InvalidateRect(g_window, &g_layout.rules_body, FALSE);
 }
 
 static void ui_mouse_down(int x, int y)
@@ -3516,6 +3703,24 @@ static void ui_mouse_down(int x, int y)
         return;
     }
 
+    if (g_rule_tab == 2 && PtInRect(&g_term_scroll_track, (POINT){x,y})) {
+        int maximum = g_terminal ? pf_terminal_scrollback_count(g_terminal) : 0;
+        pf_terminal_info info;
+        g_terminal_focus = 1;
+        g_focus = FIELD_NONE;
+        if (!maximum || !g_terminal ||
+            pf_terminal_get_info(g_terminal, &info) != 0 || info.alternate_screen)
+            return;
+        if (PtInRect(&g_term_scroll_thumb, (POINT){x,y})) {
+            g_term_scroll_drag = 1;
+            g_term_scroll_grab = y - g_term_scroll_thumb.top;
+            SetCapture(g_window);
+        } else {
+            int page = g_term_visible > 1 ? g_term_visible - 1 : 1;
+            ui_terminal_scroll_to(g_term_scroll + (y < g_term_scroll_thumb.top ? page : -page));
+        }
+        return;
+    }
     if (id == HIT_TERM_CMD) {
         g_terminal_focus = 1;
         g_term_cursor_on = 1;
@@ -3565,6 +3770,7 @@ static void ui_mouse_up(int x, int y)
 {
     pf_hit_id id = hit_find(x, y);
 
+    g_term_scroll_drag = 0;
     g_field_drag = FIELD_NONE;
     if (g_term_selecting) {
         ui_terminal_selection_point(x, y, &g_term_end_row, &g_term_end_col);
@@ -4297,7 +4503,7 @@ static void terminal_schedule_resize(void)
     int cell_w = pf_ui_px(8);
     int cell_h = pf_ui_px(18);
     unsigned cols, rows;
-    out.left += pf_ui_px(13); out.right -= pf_ui_px(13);
+    out.left += pf_ui_px(13); out.right -= pf_ui_px(29);
     out.top += pf_ui_px(6); out.bottom -= pf_ui_px(14);
     dc = GetDC(g_window);
     if (dc != NULL) {
@@ -4336,9 +4542,33 @@ static void draw_terminal(HDC dc)
     pf_terminal_info info;
     int max_scroll;
     pf_ui_fill(dc, &g_layout.rules_body, PF_TERM_BG);
-    out.left += pf_ui_px(13); out.right -= pf_ui_px(13);
+    out.left += pf_ui_px(13); out.right -= pf_ui_px(29);
     out.top += pf_ui_px(6); out.bottom -= pf_ui_px(6) + pf_ui_px(8);
     hit_add(HIT_TERM_CMD, out);
+    /* Reserve a separate rail so scrolling never steals a text-selection hit. */
+    g_term_scroll_track = (RECT){out.right + pf_ui_px(8), out.top,
+                                out.right + pf_ui_px(20), out.bottom};
+    g_term_scroll_thumb = g_term_scroll_track;
+    pf_ui_round(dc, g_term_scroll_track, pf_ui_px(5), pf_theme_cur.panel_2, PF_COLOR_NONE);
+    if (g_terminal != NULL) {
+        pf_terminal_info scroll_info;
+        int history = pf_terminal_scrollback_count(g_terminal);
+        if (pf_terminal_get_info(g_terminal, &scroll_info) == 0 &&
+            !scroll_info.alternate_screen && history > 0) {
+            int height = g_term_scroll_track.bottom - g_term_scroll_track.top;
+            int thumb = (int)((long long)height * scroll_info.rows / (history + scroll_info.rows));
+            int offset = g_term_scroll;
+            if (thumb < pf_ui_px(28)) thumb = pf_ui_px(28);
+            if (thumb > height) thumb = height;
+            if (offset < 0) offset = 0;
+            if (offset > history) offset = history;
+            g_term_scroll_thumb.top += (int)((long long)(height - thumb) * (history - offset) / history);
+            g_term_scroll_thumb.bottom = g_term_scroll_thumb.top + thumb;
+            pf_ui_round(dc, g_term_scroll_thumb, pf_ui_px(5),
+                        g_term_scroll_drag ? pf_theme_cur.lime : pf_theme_cur.muted,
+                        PF_COLOR_NONE);
+        }
+    }
     /* Keep hit testing complete, but avoid decoding history for unrelated paints. */
     if (!RectVisible(dc, &out))
         return;
@@ -4471,6 +4701,9 @@ static void draw_rules(HDC dc)
 {
     static const wchar_t *const headers_forward[7] = {
         L"状态", L"远程端口", L"本地端口", L"模式", L"活跃", L"流量", L"操作"};
+    static const wchar_t *const headers_local[7] = {
+        L"状态", L"本机端口", L"目标主机 / 端口", L"模式", L"活跃",
+        L"流量", L"操作"};
     static const wchar_t *const headers_socks[6] = {
         L"状态", L"本地端口", L"模式", L"活跃", L"流量", L"操作"};
     RECT tab;
@@ -4482,6 +4715,7 @@ static void draw_rules(HDC dc)
     rule_view view;
     int x[8];
     int forward_count;
+    int local_count;
     int socks_count;
     int count;
     int online;
@@ -4497,13 +4731,20 @@ static void draw_rules(HDC dc)
                pf_theme_cur.line);
 
     forward_count = rule_kind_count(PF_RULE_FORWARD);
+    local_count = rule_kind_count(PF_RULE_LOCAL);
     socks_count = rule_kind_count(PF_RULE_SOCKS);
     tab = g_layout.rules_head;
     tab.left += pf_ui_px(13);
     if (g_rule_tab != 2) {
-        tab.right = tab.left + pf_ui_tab_width(dc, L"端口转发", forward_count);
+        tab.right = tab.left + pf_ui_tab_width(dc, L"远程→本地", forward_count);
         hit_add(HIT_RULE_TAB_FORWARD, tab);
-        pf_ui_tab(dc, tab, L"端口转发", forward_count, g_rule_tab == 0);
+        pf_ui_tab(dc, tab, L"远程→本地", forward_count,
+                  g_rule_tab == 0 && !g_forward_dir);
+        tab.left = tab.right;
+        tab.right = tab.left + pf_ui_tab_width(dc, L"本地→远程", local_count);
+        hit_add(HIT_RULE_TAB_LOCAL, tab);
+        pf_ui_tab(dc, tab, L"本地→远程", local_count,
+                  g_rule_tab == 0 && g_forward_dir);
         tab.left = tab.right;
         tab.right = tab.left + pf_ui_tab_width(dc, L"SOCKS5", socks_count);
         hit_add(HIT_RULE_TAB_SOCKS, tab);
@@ -4626,10 +4867,14 @@ static void draw_rules(HDC dc)
                              DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    rule_columns(view.content, g_rule_tab, x);
-    columns = g_rule_tab ? 6 : 7;
+    rule_columns(view.content, g_rule_tab == 1, x);
+    columns = g_rule_tab == 1 ? 6 : 7;
     for (int i = 0; i < columns; i++) {
-        int numeric = g_rule_tab ? (i == 3 || i == 4) : (i == 4 || i == 5);
+        int numeric = g_rule_tab == 1 ? (i == 3 || i == 4) : (i == 4 || i == 5);
+        const wchar_t *const *headers =
+            g_rule_tab == 1
+                ? headers_socks
+                : (forward_local_page() ? headers_local : headers_forward);
 
         cell = view.head;
         cell.left = x[i];
@@ -4637,7 +4882,7 @@ static void draw_rules(HDC dc)
         cell.left += pf_ui_px(4);
         cell.right -= pf_ui_px(4);
         pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.table_head,
-                   g_rule_tab ? headers_socks[i] : headers_forward[i], cell,
+                   headers[i], cell,
                    (numeric ? DT_RIGHT : DT_LEFT) | DT_VCENTER |
                        DT_SINGLELINE | DT_NOPREFIX);
     }
@@ -4646,8 +4891,13 @@ static void draw_rules(HDC dc)
 
     if (count == 0) {
         if (g_rule_tab == 0)
-            pf_ui_empty(dc, view.rows, L"该分类下还没有转发规则",
-                        L"新建规则后，会话建立时自动启动");
+            pf_ui_empty(dc, view.rows,
+                        forward_local_page()
+                            ? L"该分类下还没有本地转发规则"
+                            : L"该分类下还没有转发规则",
+                        forward_local_page()
+                            ? L"本机端口经 SSH 转发到远程目标"
+                            : L"新建规则后，会话建立时自动启动");
         else
             pf_ui_empty(dc, view.rows, L"该分类下还没有 SOCKS5 规则",
                         L"仅支持一条，创建后本机应用可直接使用代理");
@@ -4692,7 +4942,28 @@ static void draw_rules(HDC dc)
                 pf_ui_badge(dc, cell, label, kind);
             }
 
-            if (g_rule_tab == 0) {
+            if (g_rule_tab == 1) {
+                cell = row;
+                cell.left = x[1] + pf_ui_px(4);
+                cell.right = x[2] - pf_ui_px(4);
+                draw_rule_port(dc, cell, item->rule.local_port, L"127.0.0.1",
+                               dim);
+            } else if (forward_local_page()) {
+                wchar_t target[256];
+
+                pf_utf8_to_wide(item->rule.target_host[0]
+                                    ? item->rule.target_host
+                                    : "127.0.0.1",
+                                target, 256);
+                cell = row;
+                cell.left = x[1] + pf_ui_px(4);
+                cell.right = x[2] - pf_ui_px(4);
+                draw_rule_port(dc, cell, item->rule.local_port, L"127.0.0.1",
+                               dim);
+                cell.left = x[2] + pf_ui_px(4);
+                cell.right = x[3] - pf_ui_px(4);
+                draw_rule_port(dc, cell, item->rule.remote_port, target, dim);
+            } else {
                 cell = row;
                 cell.left = x[1] + pf_ui_px(4);
                 cell.right = x[2] - pf_ui_px(4);
@@ -4702,18 +4973,14 @@ static void draw_rules(HDC dc)
                 cell.right = x[3] - pf_ui_px(4);
                 draw_rule_port(dc, cell, item->rule.local_port, L"127.0.0.1",
                                dim);
-            } else {
-                cell = row;
-                cell.left = x[1] + pf_ui_px(4);
-                cell.right = x[2] - pf_ui_px(4);
-                draw_rule_port(dc, cell, item->rule.local_port, L"127.0.0.1",
-                               dim);
             }
 
             cell = row;
             cell.left = x[g_rule_tab ? 2 : 3];
             cell.right = x[g_rule_tab ? 3 : 4];
-            draw_mode_chip(dc, cell, g_rule_tab == 1, dim);
+            draw_mode_chip(dc, cell,
+                           g_rule_tab == 1 ? 1 : (forward_local_page() ? 2 : 0),
+                           dim);
 
             cell = row;
             cell.left = x[g_rule_tab ? 3 : 4];
@@ -5224,6 +5491,17 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         pf_hit_id id = hit_find_ex(x, y, &index);
         TRACKMOUSEEVENT track;
 
+        if (g_term_scroll_drag && (wparam & MK_LBUTTON)) {
+            int travel = (g_term_scroll_track.bottom - g_term_scroll_track.top) -
+                         (g_term_scroll_thumb.bottom - g_term_scroll_thumb.top);
+            int position = y - g_term_scroll_grab - g_term_scroll_track.top;
+            int history = g_terminal ? pf_terminal_scrollback_count(g_terminal) : 0;
+            if (position < 0) position = 0;
+            if (position > travel) position = travel;
+            if (travel > 0)
+                ui_terminal_scroll_to(history - (int)((long long)position * history / travel));
+            return 0;
+        }
         if (g_term_selecting && (wparam & MK_LBUTTON)) {
             ui_terminal_selection_point(x, y, &g_term_end_row, &g_term_end_col);
             g_term_selected = 1;
@@ -5293,7 +5571,9 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             max_scroll = g_terminal != NULL
                              ? pf_terminal_scrollback_count(g_terminal) : 0;
             delta = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
-            g_term_scroll -= delta * 3;
+            /* Offset is measured backwards from the live screen: wheel up
+               increases history offset, wheel down returns toward live output. */
+            g_term_scroll += delta * 3;
             if (g_term_scroll < 0) g_term_scroll = 0;
             if (g_term_scroll > max_scroll) g_term_scroll = max_scroll;
             InvalidateRect(window, &g_layout.rules_body, FALSE);
@@ -5373,6 +5653,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     }
     case WM_CAPTURECHANGED:
+        g_term_scroll_drag = 0;
         g_term_selecting = 0;
         g_field_drag = FIELD_NONE;
         return 0;
@@ -5450,6 +5731,17 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_KEYDOWN:
         if (g_terminal_focus) {
+            int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (shift && ctrl && wparam == VK_END) {
+                ui_terminal_scroll_to(0);
+                return 0;
+            }
+            if (shift && !ctrl && (wparam == VK_PRIOR || wparam == VK_NEXT)) {
+                int page = g_term_visible > 1 ? g_term_visible - 1 : 1;
+                ui_terminal_scroll_to(g_term_scroll + (wparam == VK_PRIOR ? page : -page));
+                return 0;
+            }
             if ((GetKeyState(VK_CONTROL) & 0x8000) &&
                 (GetKeyState(VK_SHIFT) & 0x8000)) {
                 if (wparam == 'C') { ui_terminal_copy_selected(); return 0; }

@@ -364,23 +364,39 @@ int pf_config_default_path(wchar_t *dst, size_t dst_cch)
     return pf_path_join(dst, dst_cch, dir, L"cfg.ini");
 }
 
-int pf_config_add_rule(pf_config *cfg, pf_rule_kind kind,
-                       unsigned short remote_port, unsigned short local_port)
+int pf_config_add_rule_ex(pf_config *cfg, pf_rule_kind kind,
+                          unsigned short remote_port, unsigned short local_port,
+                          const char *target_host)
 {
     pf_rule *r;
 
     if (cfg == NULL || cfg->rule_count >= PF_CONFIG_MAX_RULES)
         return -1;
+    if (kind != PF_RULE_FORWARD && kind != PF_RULE_SOCKS &&
+        kind != PF_RULE_LOCAL)
+        return -1;
     if (local_port == 0)
         return -1;
-    if (kind == PF_RULE_FORWARD && remote_port == 0)
+    if ((kind == PF_RULE_FORWARD || kind == PF_RULE_LOCAL) && remote_port == 0)
         return -1;
 
     r = &cfg->rules[cfg->rule_count++];
+    memset(r, 0, sizeof(*r));
     r->kind = kind;
-    r->remote_port = (kind == PF_RULE_FORWARD) ? remote_port : 0;
+    r->remote_port = (kind == PF_RULE_SOCKS) ? 0 : remote_port;
     r->local_port = local_port;
+    if (kind == PF_RULE_LOCAL)
+        set_string(r->target_host, sizeof(r->target_host),
+                   (target_host != NULL && *target_host != '\0')
+                       ? target_host
+                       : "127.0.0.1");
     return 0;
+}
+
+int pf_config_add_rule(pf_config *cfg, pf_rule_kind kind,
+                       unsigned short remote_port, unsigned short local_port)
+{
+    return pf_config_add_rule_ex(cfg, kind, remote_port, local_port, NULL);
 }
 
 int pf_config_remove_rule(pf_config *cfg, int index)
@@ -554,8 +570,9 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
 
     for (i = 0; i < PF_CONFIG_MAX_RULES; i++) {
         char key[32];
-        char *rv, *lv;
+        char *rv, *lv, *mv, *tv;
         unsigned short remote, local;
+        int local_mode;
 
         snprintf(key, sizeof(key), "RemotePort%d", i);
         rv = ini_get(text, PF_CONFIG_SECTION, key);
@@ -568,13 +585,24 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
             break;
         }
 
+        snprintf(key, sizeof(key), "ForwardMode%d", i);
+        mv = ini_get(text, PF_CONFIG_SECTION, key);
+        local_mode = mv != NULL && ascii_lower((unsigned char)mv[0]) == 'l';
+        free(mv);
+
+        snprintf(key, sizeof(key), "TargetHost%d", i);
+        tv = ini_get(text, PF_CONFIG_SECTION, key);
+
         remote = parse_port(rv);
         local = parse_port(lv);
-        if (*rv == '\0')
+        if (local_mode)
+            pf_config_add_rule_ex(cfg, PF_RULE_LOCAL, remote, local, tv);
+        else if (*rv == '\0')
             pf_config_add_rule(cfg, PF_RULE_SOCKS, 0, local);
         else
             pf_config_add_rule(cfg, PF_RULE_FORWARD, remote, local);
 
+        free(tv);
         free(rv);
         free(lv);
     }
@@ -671,6 +699,16 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
             if (write_line(f, "RemotePort%d=\r\n", i) != 0 ||
                 write_line(f, "LocalPort%d=%u\r\n", i,
                            (unsigned)r->local_port) != 0)
+                goto out;
+        } else if (r->kind == PF_RULE_LOCAL) {
+            if (write_line(f, "RemotePort%d=%u\r\n", i,
+                           (unsigned)r->remote_port) != 0 ||
+                write_line(f, "LocalPort%d=%u\r\n", i,
+                           (unsigned)r->local_port) != 0 ||
+                write_line(f, "ForwardMode%d=local\r\n", i) != 0 ||
+                write_line(f, "TargetHost%d=%s\r\n", i,
+                           r->target_host[0] ? r->target_host
+                                             : "127.0.0.1") != 0)
                 goto out;
         } else {
             if (write_line(f, "RemotePort%d=%u\r\n", i,
