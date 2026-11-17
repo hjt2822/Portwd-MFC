@@ -61,6 +61,7 @@ typedef enum {
     HIT_LOG_FILTER,
     HIT_LOG_AUTOSCROLL,
     HIT_LOG_CLEAR,
+    HIT_LOG_COPY,
     HIT_TERM_CMD,
     HIT_TERM_CONNECTION,
     HIT_TERM_FONT,
@@ -252,6 +253,7 @@ static LRESULT CALLBACK toast_window_proc(HWND window, UINT message,
 static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
                                          WPARAM wparam, LPARAM lparam);
 static int ensure_popup_class(const wchar_t *name, WNDPROC proc, int *flag);
+static int ui_log_copy(void);
 static void free_log(void);
 static void free_term(void);
 static void terminal_schedule_resize(void);
@@ -3680,6 +3682,12 @@ static void ui_click_release(pf_hit_id id)
         free_log();
         pf_log_write(PF_LOG_INFO, "已清空日志");
         break;
+    case HIT_LOG_COPY:
+        if (ui_log_copy())
+            toast_show(L"会话日志已复制到剪贴板", 0, 0, NULL, 0);
+        else
+            pf_log_write(PF_LOG_WARN, "没有可复制的日志");
+        break;
     default:
         break;
     }
@@ -3700,7 +3708,7 @@ static int hit_in_rules(pf_hit_id id)
 static int hit_in_console(pf_hit_id id)
 {
     return id == HIT_LOG_FILTER || id == HIT_LOG_AUTOSCROLL ||
-           id == HIT_LOG_CLEAR;
+           id == HIT_LOG_CLEAR || id == HIT_LOG_COPY;
 }
 
 static void ui_terminal_scroll_to(int offset)
@@ -5136,6 +5144,7 @@ static void draw_console(HDC dc)
     RECT title;
     RECT chip;
     RECT clear;
+    RECT copy;
     RECT toggle;
     RECT body;
     int cy;
@@ -5182,8 +5191,14 @@ static void draw_console(HDC dc)
     pf_ui_button(dc, clear, L"清空", PF_BUTTON_TINY,
                  control_part(HIT_LOG_CLEAR));
 
-    rect_set(&toggle, clear.left - pf_ui_px(14) - pf_ui_px(34),
-             cy - pf_ui_px(9), clear.left - pf_ui_px(14), cy + pf_ui_px(9));
+    rect_set(&copy, clear.left - pf_ui_px(6) - pf_ui_px(40),
+             cy - pf_ui_px(11), clear.left - pf_ui_px(6), cy + pf_ui_px(11));
+    hit_add(HIT_LOG_COPY, copy);
+    pf_ui_button(dc, copy, L"复制", PF_BUTTON_TINY,
+                 control_part(HIT_LOG_COPY));
+
+    rect_set(&toggle, copy.left - pf_ui_px(14) - pf_ui_px(34),
+             cy - pf_ui_px(9), copy.left - pf_ui_px(14), cy + pf_ui_px(9));
     hit_add(HIT_LOG_AUTOSCROLL, toggle);
     pf_ui_switch(dc, toggle, g_log_autoscroll);
     rect_set(&rc, toggle.left - pf_ui_px(6) - pf_ui_px(60), cy - pf_ui_px(9),
@@ -5378,6 +5393,74 @@ static void free_log(void)
     g_log_head = 0;
     g_log_count = 0;
     g_log_offset = 0;
+}
+
+/* Copies the lines currently visible under the active filter, oldest first.
+   The log is read-only state, so this is the only way to export diagnostics. */
+static int ui_log_copy(void)
+{
+    size_t chars = 0;
+    wchar_t *joined;
+    wchar_t *cursor;
+    HGLOBAL memory;
+    wchar_t *dst;
+    int copied = 0;
+    int first = 1;
+
+    for (unsigned i = 0; i < g_log_count; i++) {
+        unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
+
+        if (log_line_matches(idx))
+            chars += wcslen(g_log[idx]) + 2;
+    }
+    if (chars == 0) {
+        MessageBeep(MB_ICONINFORMATION);
+        return 0;
+    }
+    joined = malloc((chars + 1) * sizeof(wchar_t));
+    if (joined == NULL)
+        return 0;
+    cursor = joined;
+    for (unsigned i = 0; i < g_log_count; i++) {
+        unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
+        size_t n;
+
+        if (!log_line_matches(idx))
+            continue;
+        n = wcslen(g_log[idx]);
+        /* One separator between kept lines only: filtered-out lines must not
+           leave trailing or doubled blank rows in the pasted text. */
+        if (!first) {
+            *cursor++ = L'\r';
+            *cursor++ = L'\n';
+        }
+        first = 0;
+        memcpy(cursor, g_log[idx], n * sizeof(wchar_t));
+        cursor += n;
+    }
+    *cursor = L'\0';
+
+    memory = GlobalAlloc(GMEM_MOVEABLE,
+                         (SIZE_T)(cursor - joined + 1) * sizeof(wchar_t));
+    if (memory != NULL) {
+        dst = GlobalLock(memory);
+        if (dst != NULL) {
+            memcpy(dst, joined, (size_t)(cursor - joined + 1) * sizeof(wchar_t));
+            GlobalUnlock(memory);
+            if (OpenClipboard(g_window)) {
+                if (EmptyClipboard() &&
+                    SetClipboardData(CF_UNICODETEXT, memory))
+                    copied = 1;
+                CloseClipboard();
+            }
+        }
+        if (!copied)
+            GlobalFree(memory);
+    }
+    free(joined);
+    if (!copied)
+        MessageBeep(MB_ICONWARNING);
+    return copied;
 }
 
 static void term_append(int kind, const wchar_t *text)

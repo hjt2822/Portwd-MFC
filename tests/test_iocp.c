@@ -105,6 +105,8 @@ static void test_queue(void)
         pf_relay_commit(r, PF_RELAY_TO_LOCAL, n);
     }
     check(total == PF_RELAY_CAPACITY, "queue stops exactly at hard capacity");
+    check(pf_relay_pending(r, PF_RELAY_TO_LOCAL) == PF_RELAY_CAPACITY,
+          "pending reports queued bytes");
     pf_relay_eof(r, PF_RELAY_TO_LOCAL);
     check(!pf_relay_is_eof(r, PF_RELAY_TO_LOCAL), "EOF waits behind queued data");
     total = 0;
@@ -118,6 +120,8 @@ static void test_queue(void)
     }
     check(total == PF_RELAY_CAPACITY && pf_relay_is_eof(r, PF_RELAY_TO_LOCAL),
           "EOF visible only after full drain");
+    check(pf_relay_pending(r, PF_RELAY_TO_LOCAL) == 0,
+          "pending drains with the queue");
     pf_relay_release(r);
 }
 

@@ -141,6 +141,19 @@ void pf_relay_consume(pf_relay *r, pf_relay_direction d, size_t bytes)
     pf_relay_wake(r);
 }
 
+size_t pf_relay_pending(pf_relay *r, pf_relay_direction d)
+{
+    relay_queue *q = queue_of(r, d);
+    uint32_t consumed = load_index(&q->consumed);
+
+    /* Read-only: safe from either side while the queues keep their
+       single-producer/single-consumer discipline. Reading the consumer side
+       first keeps the subtraction from wrapping if the queue drains between
+       the two loads; the result may overstate bytes still queued, which is
+       the harmless direction for a liveness probe. */
+    return (size_t)(load_index(&q->produced) - consumed);
+}
+
 void pf_relay_eof(pf_relay *r, pf_relay_direction d)
 {
     relay_queue *q = queue_of(r, d);

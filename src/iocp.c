@@ -11,6 +11,12 @@
 
 #define PF_IOCP_CONNECTIONS 128
 
+typedef struct {
+    u_long onoff;
+    u_long keepalivetime;
+    u_long keepaliveinterval;
+} tcp_keepalive;
+
 typedef struct endpoint endpoint;
 typedef struct {
     OVERLAPPED overlapped;
@@ -180,6 +186,9 @@ static void completed(operation *op, DWORD bytes, int error)
     if (op->kind == 1) {
         if (!error && !e->closing) {
             BOOL enabled = TRUE;
+            tcp_keepalive keep;
+            DWORD returned = 0;
+
             if (setsockopt(e->socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
                            NULL, 0) != 0) {
                 close_endpoint(e, WSAGetLastError());
@@ -187,6 +196,15 @@ static void completed(operation *op, DWORD bytes, int error)
             }
             setsockopt(e->socket, IPPROTO_TCP, TCP_NODELAY,
                        (const char *)&enabled, sizeof(enabled));
+            /* A browser tab that disappears without a FIN would otherwise pin
+               the SSH channel (and a server-side forwarding process) for
+               hours. Keepalive turns that into a bounded failure. */
+            memset(&keep, 0, sizeof(keep));
+            keep.onoff = 1;
+            keep.keepalivetime = 30000;
+            keep.keepaliveinterval = 5000;
+            WSAIoctl(e->socket, SIO_KEEPALIVE_VALS, &keep, sizeof(keep), NULL,
+                     0, &returned, NULL, NULL);
             e->connected = 1;
             /* The SSH side publishes the new state and wakes itself; pushing
                a wake here would let its delayed SSH_AGAIN handling observe
@@ -350,6 +368,8 @@ int pf_iocp_attach(pf_iocp *engine, pf_relay *relay, SOCKET socket)
 {
     endpoint *e;
     BOOL enabled = TRUE;
+    tcp_keepalive keep;
+    DWORD returned = 0;
 
     if (engine == NULL || relay == NULL || socket == INVALID_SOCKET)
         return -1;
@@ -370,6 +390,14 @@ int pf_iocp_attach(pf_iocp *engine, pf_relay *relay, SOCKET socket)
     }
     setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, (const char *)&enabled,
                sizeof(enabled));
+    /* Adopted client sockets need the same liveness bound as connected ones:
+       a vanished browser must not pin an SSH channel indefinitely. */
+    memset(&keep, 0, sizeof(keep));
+    keep.onoff = 1;
+    keep.keepalivetime = 30000;
+    keep.keepaliveinterval = 5000;
+    WSAIoctl(socket, SIO_KEEPALIVE_VALS, &keep, sizeof(keep), NULL, 0,
+             &returned, NULL, NULL);
     /* An adopted socket is already connected: publish the state the SSH pump
        waits for before the endpoint becomes visible to the worker. */
     pf_relay_connected(relay);

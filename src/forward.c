@@ -23,6 +23,30 @@
 #define PF_LOCAL_CONNECTIONS 64
 #define PF_LOCAL_CONNECT_WAIT_MS 10000
 
+/* Admission control for new SSH direct-tcpip channels. Browsers pre-connect
+   aggressively (six sockets per origin, plus speculative tabs); without a
+   ceiling a long session can leave thousands of server-side sockets and
+   channels behind and exhaust sshd's limits, after which the server refuses
+   every new login. Tokens refill linearly and a burst covers page loads. */
+#define PF_ADMIT_RATE 24          /* new channels per second, sustained */
+#define PF_ADMIT_BURST 64         /* allowed instantly after an idle spell */
+#define PF_ADMIT_INTERVAL_MS (1000u / PF_ADMIT_RATE)
+#define PF_ADMIT_LOG_MS 10000     /* at most one warning per window */
+
+/* Upper bound on how long a relay channel may sit completely idle. Browsers
+   keep pre-connected sockets open forever; each one pins an SSH channel and a
+   server-side socket. The SSH session itself stays alive independently, so
+   dropping idle relays costs nothing and keeps the server's connection table
+   from filling up over a long session.
+
+   Two windows, because the two cases differ: a channel that never carried a
+   byte is browser speculation and is reclaimed quickly, while a channel that
+   carried traffic and then went quiet may be a tunnel the user is genuinely
+   holding open (an SSH log-in, a database console), so it gets a much longer
+   grace period before being reclaimed. */
+#define PF_IDLE_TIMEOUT_MS 600000ULL   /* 10 min: never carried a byte */
+#define PF_IDLE_STALL_MS 3600000ULL    /* 60 min: carried, then went silent */
+
 /* pf_ssh_direct_open() tokens point at one of these prefixes so the session
    thread can route a completed direct-tcpip channel to its owner. */
 enum {
@@ -74,6 +98,10 @@ typedef struct channel_relay {
     int read_eof;
     int aborting;
     int paused;
+    int idle_expired;          /* idle limit hit; closing via pump_channel */
+    ULONGLONG moved;           /* bytes carried in either direction */
+    ULONGLONG moved_seen;      /* moved at the last activity refresh */
+    ULONGLONG last_activity_ms;
     ULONGLONG closing_since;
 } channel_relay;
 
@@ -128,7 +156,21 @@ struct pf_forward_manager {
     volatile LONG socks_retiring; /* refuse new direct opens while rebuilding */
     volatile LONG active;         /* all relay channels, forward + SOCKS */
     CRITICAL_SECTION rules_lock;
+    CRITICAL_SECTION admit_lock;
     channel_relay *channels; /* created on the SSH thread; drained by stop */
+
+    /* Token bucket for new direct-tcpip channels. A browser that opens
+       connections in a tight loop would otherwise fill the server's
+       connection tracking table (and pin sshd channels) until the machine
+       stops answering. Bytes per bucket, refilled linearly. */
+    LONG admit_tokens;
+    ULONGLONG admit_refill_ms;
+    ULONGLONG admit_log_ms;
+    unsigned admit_rejected;
+
+    /* Idle relays reclaimed after PF_IDLE_TIMEOUT_MS (diagnostics only). */
+    ULONGLONG idle_log_ms;
+    unsigned idle_closed;
 
     /* SOCKS5 listener and handshaking clients. The list is owned by the SOCKS
        thread; the SSH thread only writes each entry's `result`. */
@@ -183,8 +225,11 @@ static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
         pf_relay_abort(c->relay, -1);
     pf_ssh_channel_free(c->channel);
     pf_relay_release(c->relay);
-    if (c->slot >= 0)
+    if (c->slot >= 0) {
         InterlockedDecrement(&m->slots[c->slot].active);
+        InterlockedExchange64(&m->slots[c->slot].last_activity,
+                              (LONG64)GetTickCount64());
+    }
     InterlockedDecrement(&m->active);
     free(c);
 }
@@ -192,6 +237,9 @@ static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
 /* ------------------------------------------------------------------ */
 /* SOCKS5                                                             */
 /* ------------------------------------------------------------------ */
+
+static int admit_channel(pf_forward_manager *m);
+static void admit_refund(pf_forward_manager *m);
 
 static void socks_send(SOCKET s, const unsigned char *data, int len)
 {
@@ -335,8 +383,27 @@ static int socks_advance(pf_forward_manager *m, socks_conn *c)
                 socks_send_reply(c->socket, 5);
                 return -1;
             }
+            if (!admit_channel(m)) {
+                c->pending = 0;
+                /* 0x03 = network unreachable: browsers back off instead of
+                   re-dialling this hop in a tight loop. Refusing here (rather
+                   than after the channel opens) keeps the server from ever
+                   seeing the connection. */
+                socks_send_reply(c->socket, 3);
+                return -1;
+            }
+            if (InterlockedCompareExchange(&m->active, 0, 0) >=
+                PF_FORWARD_CONNECTIONS) {
+                /* Capacity, not rate: give the token straight back. */
+                c->pending = 0;
+                admit_refund(m);
+                socks_send_reply(c->socket, 3);
+                return -1;
+            }
             if (pf_ssh_direct_open(m->ssh, c->host, c->port, c) != 0) {
                 c->pending = 0;
+                /* No channel was requested, so return the token immediately. */
+                admit_refund(m);
                 socks_send_reply(c->socket, 5);
                 return -1;
             }
@@ -374,6 +441,7 @@ static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
                 socks_send_reply(c->socket, 0);
             if (relay->relay != NULL &&
                 pf_iocp_attach(m->iocp, relay->relay, c->socket) == 0) {
+                relay->last_activity_ms = GetTickCount64();
                 slot_attach(m, relay,
                             (int)InterlockedCompareExchange(&m->socks_slot, 0, 0));
                 relay->next = m->channels;
@@ -390,6 +458,7 @@ static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
                 pf_relay_release(relay->relay);
                 free(relay);
                 pf_ssh_channel_free(event->channel);
+                admit_refund(m);
                 return;
             }
             free(relay);
@@ -399,8 +468,70 @@ static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
         pf_ssh_channel_free(event->channel);
     }
     /* No wake event: the SOCKS loop polls pending results at a short cadence
-       while any client waits, so a missed signal cannot strand a client. */
+       while any client waits, so a missed signal cannot strand a client.
+       No relay was registered, so the rate token goes back: repeated open
+       failures must not permanently starve the bucket. */
+    admit_refund(m);
     InterlockedExchange(&c->result, -1);
+}
+
+/* 1 = allow one new direct-tcpip channel, 0 = refuse (caller drops the
+   client with a transient failure reply). The SOCKS and local listener
+   threads both call this, hence the lock. */
+static int admit_channel(pf_forward_manager *m)
+{
+    ULONGLONG now = GetTickCount64();
+    LONGLONG elapsed;
+    LONGLONG refill;
+    int allowed;
+
+    EnterCriticalSection(&m->admit_lock);
+    elapsed = (LONGLONG)(now - m->admit_refill_ms);
+    if (elapsed > 0) {
+        refill = elapsed / PF_ADMIT_INTERVAL_MS;
+        if (refill > 0) {
+            LONG tokens = m->admit_tokens + (LONG)refill;
+
+            if (tokens > PF_ADMIT_BURST)
+                tokens = PF_ADMIT_BURST;
+            m->admit_tokens = tokens;
+            m->admit_refill_ms += (ULONGLONG)refill * PF_ADMIT_INTERVAL_MS;
+        }
+    }
+    allowed = m->admit_tokens > 0;
+    if (allowed) {
+        m->admit_tokens--;
+    } else {
+        m->admit_rejected++;
+        if (now - m->admit_log_ms >= PF_ADMIT_LOG_MS) {
+            m->admit_log_ms = now;
+            pf_log_write(PF_LOG_WARN,
+                         "转发连接过于频繁，已暂时拒绝新连接（累计拒绝 %u 个）",
+                         m->admit_rejected);
+        }
+    }
+    LeaveCriticalSection(&m->admit_lock);
+    return allowed;
+}
+
+/* A refused local-forward accept consumes no channel: hand the token back so
+   a burst of local connections cannot starve the SOCKS side. */
+static void admit_refund(pf_forward_manager *m)
+{
+    EnterCriticalSection(&m->admit_lock);
+    if (m->admit_tokens < PF_ADMIT_BURST)
+        m->admit_tokens++;
+    LeaveCriticalSection(&m->admit_lock);
+}
+
+static void admit_init(pf_forward_manager *m)
+{
+    m->admit_tokens = PF_ADMIT_BURST;
+    m->admit_refill_ms = GetTickCount64();
+    m->admit_log_ms = GetTickCount64();
+    m->admit_rejected = 0;
+    m->idle_log_ms = GetTickCount64();
+    m->idle_closed = 0;
 }
 
 static unsigned __stdcall socks_thread(void *opaque)
@@ -600,6 +731,7 @@ static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
             relay->relay = pf_relay_create(m->wake);
             if (relay->relay != NULL &&
                 pf_iocp_attach(m->iocp, relay->relay, c->socket) == 0) {
+                relay->last_activity_ms = GetTickCount64();
                 slot_attach(m, relay, c->slot);
                 relay->next = m->channels;
                 m->channels = relay;
@@ -615,6 +747,7 @@ static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
                 pf_relay_release(relay->relay);
                 free(relay);
                 pf_ssh_channel_free(event->channel);
+                admit_refund(m);
                 return;
             }
             free(relay);
@@ -623,7 +756,9 @@ static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
     } else if (event->channel != NULL) {
         pf_ssh_channel_free(event->channel);
     }
-    /* Failure or cancellation: the listener thread still owns the socket. */
+    /* Failure or cancellation: the listener thread still owns the socket, and no
+       relay was registered, so return the rate token. */
+    admit_refund(m);
     InterlockedExchange(&c->result, -1);
 }
 
@@ -698,10 +833,24 @@ static unsigned __stdcall local_thread(void *opaque)
                         closesocket(s);
                         continue;
                     }
+                    /* Refuse before asking for a channel: a client that never
+                       becomes a relay must not cost the server anything. */
+                    if (!admit_channel(m)) {
+                        closesocket(s);
+                        continue;
+                    }
+                    if (InterlockedCompareExchange(&m->active, 0, 0) >=
+                        PF_FORWARD_CONNECTIONS) {
+                        /* Capacity, not rate: give the token straight back. */
+                        admit_refund(m);
+                        closesocket(s);
+                        continue;
+                    }
                     ioctlsocket(s, FIONBIO, &mode);
                     c = calloc(1, sizeof(*c));
                     if (c == NULL) {
                         closesocket(s);
+                        admit_refund(m);
                         continue;
                     }
                     c->token.kind = DIRECT_TOKEN_LOCAL;
@@ -738,8 +887,10 @@ static unsigned __stdcall local_thread(void *opaque)
             if (rc < 0 ||
                 (rc == 0 &&
                  (DWORD)(GetTickCount() - c->deadline) < 0x80000000u)) {
+                /* The client never became a channel: hand the token back. */
                 *link = c->next;
                 closesocket(c->socket);
+                admit_refund(m);
                 free(c);
                 m->local_count--;
                 continue;
@@ -872,6 +1023,14 @@ static void session_closing(void *opaque)
         InterlockedExchange(&m->slots[i].bound, 0);
 }
 
+/* How long this relay may sit byte-idle before session_tick() reclaims it.
+   A channel that never carried a byte is browser speculation; one that did
+   may be a tunnel the user is deliberately holding open. */
+static ULONGLONG relay_idle_limit(const channel_relay *c)
+{
+    return c->moved != 0 ? PF_IDLE_STALL_MS : PF_IDLE_TIMEOUT_MS;
+}
+
 static int pump_channel(pf_forward_manager *m, channel_relay *c)
 {
     const void *readable;
@@ -879,7 +1038,20 @@ static int pump_channel(pf_forward_manager *m, channel_relay *c)
     size_t n;
     int rc;
 
-    if (pf_relay_error(c->relay) || c->aborting) {
+    if (c->idle_expired &&
+        (pf_relay_pending(c->relay, PF_RELAY_TO_SSH) != 0 ||
+         pf_relay_pending(c->relay, PF_RELAY_TO_LOCAL) != 0)) {
+        /* Bytes were queued between session_tick()'s idle decision and this
+           pump, so the relay woke up after all: cancel the reclaim rather
+           than discard a response that just started. */
+        c->idle_expired = 0;
+        c->last_activity_ms = GetTickCount64();
+    }
+
+    /* The idle reclaim only fires on a relay that carried nothing lately (no
+       bytes moved and both queues empty), so aborting the local socket here
+       cannot discard payload. */
+    if (pf_relay_error(c->relay) || c->aborting || c->idle_expired) {
         /* A nonblocking close may return SSH_AGAIN. Keep the channel on the
            session thread until CLOSE is actually written; freeing it early
            leaves the peer waiting for a channel that never ends. */
@@ -905,6 +1077,7 @@ static int pump_channel(pf_forward_manager *m, channel_relay *c)
         if (rc <= 0)
             break;
         pf_relay_consume(c->relay, PF_RELAY_TO_SSH, (size_t)rc);
+        c->moved += (size_t)rc;
         slot_add_stats(m, c, 1, (size_t)rc);
     }
     /*
@@ -929,8 +1102,10 @@ static int pump_channel(pf_forward_manager *m, channel_relay *c)
                 break;
             rc = ssh_channel_read_nonblocking(c->channel, writable, (uint32_t)n, 0);
             pf_relay_commit(c->relay, PF_RELAY_TO_LOCAL, rc > 0 ? (size_t)rc : 0);
-            if (rc > 0)
+            if (rc > 0) {
+                c->moved += (size_t)rc;
                 slot_add_stats(m, c, 0, (size_t)rc);
+            }
             if (rc == SSH_ERROR)
                 return -1;
             if (rc <= 0)
@@ -972,6 +1147,40 @@ static int session_tick(void *opaque)
             *link = c->next;
             dispose_channel(m, c, 1);
             continue;
+        }
+        /* Byte counters are the only reliable liveness signal here: a browser
+           that pre-connects through SOCKS and then goes quiet holds an SSH
+           channel plus a server-side socket for as long as it lives. Reclaim
+           those quickly. Channels that carried traffic and then fell silent
+           may be a tunnel the user is deliberately holding (an interactive
+           session, a database console), so they only expire after a long
+           stall. */
+        if (c->moved != c->moved_seen ||
+            pf_relay_pending(c->relay, PF_RELAY_TO_SSH) != 0 ||
+            pf_relay_pending(c->relay, PF_RELAY_TO_LOCAL) != 0) {
+            /* Queued bytes count as activity: a relay that is merely
+               backpressured (the peer is slow, not gone) must not be
+               reclaimed. TCP keepalive covers a peer that stopped reading
+               and died. */
+            c->moved_seen = c->moved;
+            c->last_activity_ms = GetTickCount64();
+        } else if (!c->aborting && !c->idle_expired &&
+                   GetTickCount64() - c->last_activity_ms > relay_idle_limit(c)) {
+            ULONGLONG now = GetTickCount64();
+
+            /* Ask for a clean SSH close instead of freeing the channel here:
+               a hard free can leave the server-side channel and its socket
+               dangling until sshd's own timeout, which is exactly the
+               accumulation this reclaim exists to prevent. pump_channel()
+               finishes the close below and reaps the relay. */
+            c->idle_expired = 1;
+            m->idle_closed++;
+            if (now - m->idle_log_ms >= PF_ADMIT_LOG_MS) {
+                m->idle_log_ms = now;
+                pf_log_write(PF_LOG_INFO,
+                             "回收空闲转发连接（累计 %u 个），避免占用服务器连接",
+                             m->idle_closed);
+            }
         }
         if (c->paused && pf_relay_is_connected(c->relay)) {
             pf_relay_connected(c->relay);
@@ -1041,6 +1250,7 @@ static void session_event(const pf_ssh_event *event, void *opaque)
     }
     c->channel = event->channel;
     c->paused = 1;
+    c->last_activity_ms = GetTickCount64();
     c->relay = pf_relay_create(m->wake);
     if (c->relay == NULL ||
         pf_iocp_connect(m->iocp, c->relay, local_port, 10000) != 0) {
@@ -1156,6 +1366,8 @@ int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
         return -1;
     m->socks_listener = INVALID_SOCKET;
     InitializeCriticalSection(&m->rules_lock);
+    InitializeCriticalSection(&m->admit_lock);
+    admit_init(m);
     m->count = count;
     m->socks_slot = PF_NO_SLOT;
     snprintf(m->remote_bind, sizeof(m->remote_bind), "%s", remote_bind);
@@ -1273,6 +1485,7 @@ void pf_forward_stop(pf_forward_manager *m)
     if (m->local_stop != NULL)
         CloseHandle(m->local_stop);
     DeleteCriticalSection(&m->rules_lock);
+    DeleteCriticalSection(&m->admit_lock);
     free(m);
 }
 

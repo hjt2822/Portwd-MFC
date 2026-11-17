@@ -21,6 +21,8 @@ size_t pf_relay_reserve(pf_relay *r, pf_relay_direction d, void **data);
 void pf_relay_commit(pf_relay *r, pf_relay_direction d, size_t bytes);
 size_t pf_relay_peek(pf_relay *r, pf_relay_direction d, const void **data);
 void pf_relay_consume(pf_relay *r, pf_relay_direction d, size_t bytes);
+/* Bytes committed but not yet consumed: a read-only liveness probe. */
+size_t pf_relay_pending(pf_relay *r, pf_relay_direction d);
 void pf_relay_eof(pf_relay *r, pf_relay_direction d);
 int pf_relay_is_eof(pf_relay *r, pf_relay_direction d);
 void pf_relay_abort(pf_relay *r, int error);
