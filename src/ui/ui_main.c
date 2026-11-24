@@ -4675,6 +4675,11 @@ static void draw_terminal(HDC dc)
                 COLORREF fg = PF_TERM_FG, bg = PF_TERM_BG;
                 RECT cell_rc = {x, y, x + cell_w, y + cell_h};
                 if (x >= out.right) break;
+                /* A wide glyph keeps its codepoint in the lead cell and UINT32_MAX
+                   in the trailing cell. The lead paints both columns, so the
+                   trailing cell must not overpaint half of it with a space. */
+                if (have_line && col > 0 && cell.chars[0] == UINT32_MAX)
+                    continue;
                 if (have_line) {
                     fg = term_color(cell.fg, 1); bg = term_color(cell.bg, 0);
                     /* Explicit remote colours/backgrounds and reverse video win. */
@@ -4686,8 +4691,14 @@ static void draw_terminal(HDC dc)
                     if (cell.attrs.reverse) { COLORREF t = fg; fg = bg; bg = t; }
                     if (cell.attrs.conceal) fg = bg;
                     int selected = ui_terminal_cell_selected(source_row, col);
-                    if (cell.width == 2)
+                    if (cell.width == 2) {
                         selected |= ui_terminal_cell_selected(source_row, col + 1);
+                        /* Rasterise the full double-width glyph instead of
+                           clipping it to one monospace cell. */
+                        cell_rc.right = x + 2 * cell_w;
+                        if (cell_rc.right > out.right)
+                            cell_rc.right = out.right;
+                    }
                     if ((cell.width == 0 || cell.chars[0] == UINT32_MAX) && col > 0)
                         selected |= ui_terminal_cell_selected(source_row, col - 1);
                     if (selected) { bg = RGB(58, 83, 116); fg = RGB(255, 255, 255); }
@@ -4709,7 +4720,7 @@ static void draw_terminal(HDC dc)
                             n ? chars : L" ", n ? n : 1, NULL);
                 if (cell.attrs.underline)
                     pf_ui_line(dc, x, y + cell_h - 2,
-                               x + cell_w, y + cell_h - 2, fg);
+                               cell_rc.right, y + cell_h - 2, fg);
             }
         }
     }
