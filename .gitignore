@@ -6,3 +6,14 @@ build/
 
 # 本地审查报告与回滚资料
 .audit/
+
+# Android / Gradle 构建产物
+android/.gradle/
+android/local.properties
+android/.idea/
+android/**/*.iml
+android/.kotlin/
+android/app/.cxx/
+android/captures/
+*.apk
+*.aab
