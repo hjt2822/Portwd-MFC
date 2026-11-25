@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windns.h>
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,6 +157,7 @@ struct pf_forward_manager {
     char socks_bind[64];
     volatile LONG socks_port;
     volatile LONG socks_retiring; /* refuse new direct opens while rebuilding */
+    volatile LONG prefer_ipv6;    /* SOCKS5 SSH exits resolve AAAA first */
     volatile LONG active;         /* all relay channels, forward + SOCKS */
     CRITICAL_SECTION rules_lock;
     CRITICAL_SECTION admit_lock;
@@ -262,6 +264,46 @@ static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
 
 static int admit_channel(pf_forward_manager *m);
 static void admit_refund(pf_forward_manager *m);
+
+/* Resolves host to a numeric IPv6 address when one exists. Returns 1 and
+   fills out when it found an AAAA record; 0 leaves the caller's host intact
+   (IPv4 literal, no AAAA, or already a literal IPv6 address).
+   getaddrinfo() with AF_INET6 hides AAAA records on machines without a global
+   IPv6 address, so query the DNS client directly instead. */
+static int socks_ipv6_target(const char *host, char *out, size_t capacity)
+{
+    PDNS_RECORD rec = NULL;
+    PDNS_RECORD it;
+    wchar_t wide[256];
+    wchar_t text[64];
+    unsigned char probe[4];
+    int found = 0;
+
+    if (host == NULL || host[0] == '\0' || strchr(host, ':') != NULL)
+        return 0;
+    if (inet_pton(AF_INET, host, probe) == 1)
+        return 0;
+    if (MultiByteToWideChar(CP_UTF8, 0, host, -1, wide,
+                            (int)(sizeof(wide) / sizeof(wide[0]))) <= 0)
+        return 0;
+    if (DnsQuery_W(wide, DNS_TYPE_AAAA, DNS_QUERY_STANDARD, NULL, &rec, NULL) !=
+        0)
+        return 0;
+    for (it = rec; it != NULL; it = it->pNext) {
+        if (it->wType != DNS_TYPE_AAAA)
+            continue;
+        if (InetNtopW(AF_INET6, &it->Data.AAAA.Ip6Address, text,
+                      (DWORD)(sizeof(text) / sizeof(text[0]))) == NULL)
+            continue;
+        if (WideCharToMultiByte(CP_UTF8, 0, text, -1, out, (int)capacity, NULL,
+                                NULL) <= 0)
+            continue;
+        found = 1;
+        break;
+    }
+    DnsRecordListFree(rec, DnsFreeRecordList);
+    return found;
+}
 
 static void socks_send(SOCKET s, const unsigned char *data, int len)
 {
@@ -397,6 +439,12 @@ static int socks_advance(pf_forward_manager *m, socks_conn *c)
             if (port == 0)
                 goto bad_request;
             c->port = port;
+            if (InterlockedCompareExchange(&m->prefer_ipv6, 0, 0) != 0) {
+                char v6[INET6_ADDRSTRLEN];
+
+                if (socks_ipv6_target(c->host, v6, sizeof(v6)))
+                    snprintf(c->host, sizeof(c->host), "%s", v6);
+            }
             c->state = SOCKS_WAIT;
             c->pending = 1;
             c->result = 0;
@@ -626,6 +674,12 @@ int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
     c->token.kind = DIRECT_TOKEN_SOCKS_EXT;
     c->socket = socket;
     snprintf(c->host, sizeof(c->host), "%s", host);
+    if (InterlockedCompareExchange(&m->prefer_ipv6, 0, 0) != 0) {
+        char v6[INET6_ADDRSTRLEN];
+
+        if (socks_ipv6_target(c->host, v6, sizeof(v6)))
+            snprintf(c->host, sizeof(c->host), "%s", v6);
+    }
     c->port = port;
     c->state = SOCKS_WAIT;
     c->pending = 1;
@@ -646,7 +700,7 @@ int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
     }
     c->next = m->ext_conns;
     m->ext_conns = c;
-    if (pf_ssh_direct_open(m->ssh, host, port, c) != 0) {
+    if (pf_ssh_direct_open(m->ssh, c->host, port, c) != 0) {
         m->ext_conns = c->next;
         LeaveCriticalSection(&m->ext_lock);
         admit_refund(m);
@@ -655,6 +709,13 @@ int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
     }
     LeaveCriticalSection(&m->ext_lock);
     return 0;
+}
+
+void pf_forward_set_prefer_ipv6(pf_forward_manager *m, int enable)
+{
+    if (m == NULL)
+        return;
+    InterlockedExchange(&m->prefer_ipv6, enable ? 1 : 0);
 }
 
 static void admit_init(pf_forward_manager *m)

@@ -482,9 +482,76 @@ static int connect_error_code(int error)
     }
 }
 
-/* Non-blocking connect to the first usable address. */
+/* One non-blocking connect attempt; INVALID_SOCKET on failure. */
+static SOCKET connect_addr(const struct addrinfo *ai, DWORD deadline,
+                           int *last_error)
+{
+    SOCKET remote;
+    u_long nonblocking = 1;
+    int connected = 0;
+
+    remote = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (remote == INVALID_SOCKET)
+        return INVALID_SOCKET;
+    ioctlsocket(remote, FIONBIO, &nonblocking);
+    if (connect(remote, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+        connected = 1;
+    } else {
+        int error = WSAGetLastError();
+
+        if (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS) {
+            for (;;) {
+                fd_set write_set, error_set;
+                struct timeval tv;
+
+                if (GetTickCount() >= deadline || socks_stopping()) {
+                    *last_error = WSAETIMEDOUT;
+                    break;
+                }
+                FD_ZERO(&write_set);
+                FD_SET(remote, &write_set);
+                FD_ZERO(&error_set);
+                FD_SET(remote, &error_set);
+                tv.tv_sec = 0;
+                tv.tv_usec = 100 * 1000;
+                if (select(0, NULL, &write_set, &error_set, &tv) > 0) {
+                    int so_error = 0;
+                    int so_length = (int)sizeof(so_error);
+
+                    if (FD_ISSET(remote, &error_set) ||
+                        getsockopt(remote, SOL_SOCKET, SO_ERROR,
+                                   (char *)&so_error, &so_length) != 0)
+                        so_error = WSAECONNREFUSED;
+                    if (so_error == 0) {
+                        connected = 1;
+                    } else {
+                        *last_error = so_error;
+                    }
+                    break;
+                }
+                if (WSAGetLastError() == WSAEINTR)
+                    continue;
+                if (WSAGetLastError() != WSAEWOULDBLOCK) {
+                    *last_error = WSAGetLastError();
+                    break;
+                }
+            }
+        } else {
+            *last_error = error;
+        }
+    }
+
+    if (!connected) {
+        closesocket(remote);
+        return INVALID_SOCKET;
+    }
+    return remote;
+}
+
+/* Non-blocking connect to the first usable address. With prefer_ipv6 the
+   address list is walked twice: IPv6 entries first, then everything else. */
 static SOCKET direct_connect(const char *host, unsigned short port,
-                             unsigned char *code)
+                             int prefer_ipv6, unsigned char *code)
 {
     struct addrinfo hints;
     struct addrinfo *res = NULL;
@@ -492,8 +559,8 @@ static SOCKET direct_connect(const char *host, unsigned short port,
     char service[8];
     SOCKET remote = INVALID_SOCKET;
     DWORD deadline = GetTickCount() + PF_SOCKS_SERVER_CONNECT_MS;
-    u_long nonblocking = 1;
     int last_error = 0;
+    int pass, passes = prefer_ipv6 ? 2 : 1;
 
     *code = 0x04;
     snprintf(service, sizeof(service), "%u", (unsigned)port);
@@ -504,64 +571,17 @@ static SOCKET direct_connect(const char *host, unsigned short port,
     if (getaddrinfo(host, service, &hints, &res) != 0)
         return INVALID_SOCKET;
 
-    for (it = res; it != NULL; it = it->ai_next) {
-        int connected = 0;
-
-        remote = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
-        if (remote == INVALID_SOCKET)
-            continue;
-        ioctlsocket(remote, FIONBIO, &nonblocking);
-        if (connect(remote, it->ai_addr, (int)it->ai_addrlen) == 0) {
-            connected = 1;
-        } else {
-            int error = WSAGetLastError();
-
-            if (error == WSAEWOULDBLOCK || error == WSAEINPROGRESS) {
-                for (;;) {
-                    fd_set write_set, error_set;
-                    struct timeval tv;
-
-                    if (GetTickCount() >= deadline || socks_stopping()) {
-                        last_error = WSAETIMEDOUT;
-                        break;
-                    }
-                    FD_ZERO(&write_set);
-                    FD_SET(remote, &write_set);
-                    FD_ZERO(&error_set);
-                    FD_SET(remote, &error_set);
-                    tv.tv_sec = 0;
-                    tv.tv_usec = 100 * 1000;
-                    if (select(0, NULL, &write_set, &error_set, &tv) > 0) {
-                        int so_error = 0;
-                        int so_length = (int)sizeof(so_error);
-
-                        if (FD_ISSET(remote, &error_set) ||
-                            getsockopt(remote, SOL_SOCKET, SO_ERROR,
-                                       (char *)&so_error, &so_length) != 0)
-                            so_error = WSAECONNREFUSED;
-                        if (so_error == 0) {
-                            connected = 1;
-                        } else {
-                            last_error = so_error;
-                        }
-                        break;
-                    }
-                    if (WSAGetLastError() == WSAEINTR)
-                        continue;
-                    if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                        last_error = WSAGetLastError();
-                        break;
-                    }
-                }
-            } else {
-                last_error = error;
-            }
+    for (pass = 0; pass < passes && remote == INVALID_SOCKET; pass++) {
+        for (it = res; it != NULL; it = it->ai_next) {
+            if (prefer_ipv6 &&
+                ((pass == 0) != (it->ai_family == AF_INET6)))
+                continue;
+            remote = connect_addr(it, deadline, &last_error);
+            if (remote != INVALID_SOCKET || socks_stopping())
+                break;
         }
-
-        if (connected)
+        if (socks_stopping())
             break;
-        closesocket(remote);
-        remote = INVALID_SOCKET;
     }
     freeaddrinfo(res);
 
@@ -667,7 +687,7 @@ static int serve_client(socks_client *client, const pf_socks_options *options)
         return 1;
     }
 
-    remote = direct_connect(host, port, &code);
+    remote = direct_connect(host, port, options->prefer_ipv6, &code);
     if (remote == INVALID_SOCKET) {
         send_reply(client->socket, code);
         return 0;
@@ -913,9 +933,10 @@ int pf_socks_server_start(const pf_socks_options *options,
     g_to_target = 0;
     g_to_client = 0;
     g_reject_log_ms = 0;
-    snprintf(g_detail, sizeof(g_detail), "监听 %s:%u · 出口 %s", bind,
+    snprintf(g_detail, sizeof(g_detail), "监听 %s:%u · 出口 %s%s", bind,
              (unsigned)port,
-             options->exit_mode == 0 ? "SSH 隧道" : "本机直连");
+             options->exit_mode == 0 ? "SSH 隧道" : "本机直连",
+             options->prefer_ipv6 ? " · IPv6 优先" : "");
     LeaveCriticalSection(&g_lock);
 
     thread = (HANDLE)_beginthreadex(NULL, 0, listener_thread,

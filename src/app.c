@@ -669,6 +669,7 @@ static void handle_connect(const app_cmd *cmd)
     }
 
     g_manager = manager;
+    pf_forward_set_prefer_ipv6(manager, g_config.socks_prefer_ipv6);
     pf_socks_server_set_forward(manager);
     g_state = PF_APP_CONNECTING;
     g_detail[0] = '\0';
@@ -875,6 +876,8 @@ static void handle_socks_server(const app_cmd *cmd)
     }
     if (options.exit_mode != 0 && options.exit_mode != 1)
         options.exit_mode = 0;
+    if (options.prefer_ipv6 != 0 && options.prefer_ipv6 != 1)
+        options.prefer_ipv6 = 0;
     if (options.auth_mode != 0 && options.auth_mode != 1)
         options.auth_mode = 0;
     if (options.bind[0] == '\0')
@@ -893,6 +896,7 @@ static void handle_socks_server(const app_cmd *cmd)
                 options.bind);
     g_config.socks_server_port = options.port;
     g_config.socks_server_exit = options.exit_mode;
+    g_config.socks_prefer_ipv6 = options.prefer_ipv6;
     g_config.socks_server_auth = options.auth_mode;
     copy_string(g_config.socks_server_user, sizeof(g_config.socks_server_user),
                 options.username);
@@ -908,6 +912,10 @@ static void handle_socks_server(const app_cmd *cmd)
         g_config.socks_server_password = pf_utf8_dup(options.password);
     set_socks_password_view(g_config.socks_server_password);
     save_config();
+
+    /* Rule-row SOCKS exits use the same switch, even while the standalone
+       listener stays disabled. */
+    pf_forward_set_prefer_ipv6(g_manager, g_config.socks_prefer_ipv6);
 
     if (!options.enabled) {
         pf_socks_server_stop();
@@ -1133,6 +1141,7 @@ static void publish_snapshot(void)
         snap.socks_server_enabled = g_config.socks_server_enabled;
         snap.socks_server_listening = ss.listening;
         snap.socks_server_exit = g_config.socks_server_exit;
+        snap.socks_prefer_ipv6 = g_config.socks_prefer_ipv6;
         snap.socks_server_auth = g_config.socks_server_auth;
         copy_string(snap.socks_server_bind, sizeof(snap.socks_server_bind),
                     g_config.socks_server_bind);
@@ -1295,6 +1304,7 @@ int pf_app_init(HWND window)
         memset(&options, 0, sizeof(options));
         options.enabled = 1;
         options.exit_mode = g_config.socks_server_exit;
+        options.prefer_ipv6 = g_config.socks_prefer_ipv6;
         options.auth_mode = g_config.socks_server_auth;
         options.port = g_config.socks_server_port;
         copy_string(options.bind, sizeof(options.bind),

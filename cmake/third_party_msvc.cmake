@@ -102,4 +102,4 @@ target_include_directories(pf_deps INTERFACE
     "${PF_DEPS_BIN}/libssh-mirror-libssh-0.11.3/include")
 target_link_libraries(pf_deps INTERFACE
     ssh
-    ws2_32 winmm crypt32 bcrypt advapi32 user32 gdi32 shell32 ole32 comctl32 uuid iphlpapi)
+    ws2_32 winmm crypt32 bcrypt advapi32 user32 gdi32 shell32 ole32 comctl32 uuid iphlpapi dnsapi)
