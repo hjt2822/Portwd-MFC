@@ -98,6 +98,7 @@ add_library(pf_core STATIC
     src/relay.c
     src/iocp.c
     src/forward.c
+    src/socks_server.c
     src/ssh_client.c
     src/sftp_client.c)
 

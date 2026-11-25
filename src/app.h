@@ -1,6 +1,7 @@
 #ifndef PF_APP_H
 #define PF_APP_H
 
+#include "socks_server.h"
 #include "config.h"
 
 #include <windows.h>
@@ -87,6 +88,23 @@ typedef struct {
     unsigned rules_seq;   /* bumped after every rule command */
     int socks_bind_nonloopback;
 
+    /* Standalone SOCKS5 server state (empty unless enabled). */
+    int socks_server_enabled;
+    int socks_server_listening;
+    int socks_server_exit;
+    int socks_server_auth;
+    char socks_server_bind[64];
+    unsigned short socks_server_port;
+    char socks_server_user[64];
+    char socks_server_allow[512];
+    int socks_server_has_password;
+    unsigned socks_server_active;
+    unsigned socks_server_total;
+    unsigned socks_server_rejected;
+    unsigned long long socks_server_to_target;
+    unsigned long long socks_server_to_client;
+    char socks_server_detail[256];
+
     char host[256];
     unsigned short port;
     char user[128];
@@ -135,6 +153,14 @@ void pf_app_get_snapshot(pf_app_snapshot *out);
 /* Copies the stored password into dst (UTF-8 -> UTF-16). Returns 0 when a
    password exists, 1 when empty, -1 on conversion failure. */
 int pf_app_get_password(wchar_t *dst, size_t dst_cch);
+
+/* Same as above for the standalone SOCKS5 server credential. */
+int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch);
+
+/* Persists the standalone SOCKS5 server settings and starts/stops the
+   listener accordingly. Returns 0 when queued, -1 on invalid input or a full
+   queue. The password is encrypted with DPAPI before it reaches cfg.ini. */
+int pf_app_socks_server_apply(const pf_socks_options *options);
 
 /* Queues a connection. Returns 0 when queued, -1 when a session already
    exists or the queue is full. */

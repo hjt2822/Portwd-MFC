@@ -51,7 +51,8 @@
    thread can route a completed direct-tcpip channel to its owner. */
 enum {
     DIRECT_TOKEN_SOCKS = 1,
-    DIRECT_TOKEN_LOCAL = 2
+    DIRECT_TOKEN_LOCAL = 2,
+    DIRECT_TOKEN_SOCKS_EXT = 3 /* external SOCKS5 server, see socks_server.c */
 };
 
 typedef struct {
@@ -92,6 +93,7 @@ typedef struct channel_relay {
     ssh_channel channel;
     pf_relay *relay;
     int slot; /* full rule index, -1 when the row no longer exists */
+    int ext;  /* handed over by the standalone SOCKS5 server */
     LONG revoke;
     LONG epoch;
     int sent_eof;
@@ -189,6 +191,16 @@ struct pf_forward_manager {
     local_conn *local_conns;
     unsigned local_count;
     volatile LONG local_retiring; /* refuse new direct opens while rebuilding */
+
+    /* Clients handed over by the standalone SOCKS5 server (socks_server.c).
+       The list is touched by the accepting thread, the SSH thread and stop,
+       hence the dedicated lock. */
+    CRITICAL_SECTION ext_lock;
+    int ext_stopping;
+    socks_conn *ext_conns;
+    volatile LONG ext_active;
+    volatile LONG64 ext_to_remote;
+    volatile LONG64 ext_to_local;
 };
 
 static void slot_attach(pf_forward_manager *m, channel_relay *c, int slot)
@@ -207,7 +219,15 @@ static void slot_add_stats(pf_forward_manager *m, channel_relay *c,
 {
     forward_slot *slot;
 
-    if (bytes == 0 || c->slot < 0)
+    if (bytes == 0)
+        return;
+    if (c->ext) {
+        if (to_remote)
+            InterlockedExchangeAdd64(&m->ext_to_remote, (LONG64)bytes);
+        else
+            InterlockedExchangeAdd64(&m->ext_to_local, (LONG64)bytes);
+    }
+    if (c->slot < 0)
         return;
     slot = &m->slots[c->slot];
     if (c->epoch != InterlockedCompareExchange(&slot->stats_epoch, 0, 0))
@@ -230,6 +250,8 @@ static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
         InterlockedExchange64(&m->slots[c->slot].last_activity,
                               (LONG64)GetTickCount64());
     }
+    if (c->ext)
+        InterlockedDecrement(&m->ext_active);
     InterlockedDecrement(&m->active);
     free(c);
 }
@@ -475,6 +497,71 @@ static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
     InterlockedExchange(&c->result, -1);
 }
 
+static void socks_ext_unlink(pf_forward_manager *m, socks_conn *c)
+{
+    socks_conn **link;
+
+    EnterCriticalSection(&m->ext_lock);
+    link = &m->ext_conns;
+    while (*link != NULL && *link != c)
+        link = &(*link)->next;
+    if (*link == c)
+        *link = c->next;
+    LeaveCriticalSection(&m->ext_lock);
+}
+
+/* Session thread: completes a channel requested by the standalone SOCKS5
+   server. The server worker is gone, so this owns the socket either way. */
+static void socks_ext_complete(pf_forward_manager *m,
+                               const pf_ssh_event *event)
+{
+    socks_conn *c = event->token;
+    int replied = 0;
+
+    if (c == NULL)
+        return;
+    socks_ext_unlink(m, c);
+
+    if (event->channel != NULL &&
+        InterlockedCompareExchange(&m->active, 0, 0) < PF_FORWARD_CONNECTIONS) {
+        channel_relay *relay = calloc(1, sizeof(*relay));
+
+        if (relay != NULL) {
+            relay->channel = event->channel;
+            relay->relay = pf_relay_create(m->wake);
+            /* The success reply must precede any relayed byte. */
+            if (relay->relay != NULL) {
+                socks_send_reply(c->socket, 0);
+                replied = 1;
+            }
+            if (relay->relay != NULL &&
+                pf_iocp_attach(m->iocp, relay->relay, c->socket) == 0) {
+                relay->ext = 1;
+                relay->last_activity_ms = GetTickCount64();
+                slot_attach(m, relay,
+                            (int)InterlockedCompareExchange(&m->socks_slot, 0, 0));
+                relay->next = m->channels;
+                m->channels = relay;
+                InterlockedIncrement(&m->active);
+                InterlockedIncrement(&m->ext_active);
+                free(c);
+                return;
+            }
+            pf_relay_release(relay->relay);
+            free(relay);
+        }
+        pf_ssh_channel_free(event->channel);
+    } else if (event->channel != NULL) {
+        pf_ssh_channel_free(event->channel);
+    }
+
+    if (!replied)
+        socks_send_reply(c->socket, 5);
+    closesocket(c->socket);
+    admit_refund(m);
+    free(c);
+}
+
 /* 1 = allow one new direct-tcpip channel, 0 = refuse (caller drops the
    client with a transient failure reply). The SOCKS and local listener
    threads both call this, hence the lock. */
@@ -522,6 +609,52 @@ static void admit_refund(pf_forward_manager *m)
     if (m->admit_tokens < PF_ADMIT_BURST)
         m->admit_tokens++;
     LeaveCriticalSection(&m->admit_lock);
+}
+
+int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
+                            const char *host, unsigned short port)
+{
+    socks_conn *c;
+
+    if (m == NULL || socket == INVALID_SOCKET || host == NULL ||
+        host[0] == '\0' || strlen(host) >= 256 || port == 0)
+        return -1;
+
+    c = calloc(1, sizeof(*c));
+    if (c == NULL)
+        return -1;
+    c->token.kind = DIRECT_TOKEN_SOCKS_EXT;
+    c->socket = socket;
+    snprintf(c->host, sizeof(c->host), "%s", host);
+    c->port = port;
+    c->state = SOCKS_WAIT;
+    c->pending = 1;
+
+    /* The lock covers pf_ssh_direct_open() so pf_forward_stop() cannot free
+       the session between the check and the enqueue. */
+    EnterCriticalSection(&m->ext_lock);
+    if (m->ext_stopping || m->ssh == NULL ||
+        InterlockedCompareExchange(&m->socks_retiring, 0, 0)) {
+        LeaveCriticalSection(&m->ext_lock);
+        free(c);
+        return -1;
+    }
+    if (!admit_channel(m)) {
+        LeaveCriticalSection(&m->ext_lock);
+        free(c);
+        return -1;
+    }
+    c->next = m->ext_conns;
+    m->ext_conns = c;
+    if (pf_ssh_direct_open(m->ssh, host, port, c) != 0) {
+        m->ext_conns = c->next;
+        LeaveCriticalSection(&m->ext_lock);
+        admit_refund(m);
+        free(c);
+        return -1;
+    }
+    LeaveCriticalSection(&m->ext_lock);
+    return 0;
 }
 
 static void admit_init(pf_forward_manager *m)
@@ -657,6 +790,25 @@ static void socks_conns_free(pf_forward_manager *m)
             closesocket(c->socket);
         free(c);
         m->socks_count--;
+    }
+}
+
+/* After pf_ssh_stop() every pending direct-open token has been delivered, so
+   anything still on the external list was never completed. */
+static void ext_conns_free(pf_forward_manager *m)
+{
+    socks_conn *c;
+
+    EnterCriticalSection(&m->ext_lock);
+    c = m->ext_conns;
+    m->ext_conns = NULL;
+    LeaveCriticalSection(&m->ext_lock);
+    while (c != NULL) {
+        socks_conn *next = c->next;
+
+        closesocket(c->socket);
+        free(c);
+        c = next;
     }
 }
 
@@ -1213,6 +1365,8 @@ static void session_event(const pf_ssh_event *event, void *opaque)
 
         if (token != NULL && token->kind == DIRECT_TOKEN_LOCAL)
             local_complete(m, event);
+        else if (token != NULL && token->kind == DIRECT_TOKEN_SOCKS_EXT)
+            socks_ext_complete(m, event);
         else
             socks_complete(m, event);
         return;
@@ -1367,6 +1521,7 @@ int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
     m->socks_listener = INVALID_SOCKET;
     InitializeCriticalSection(&m->rules_lock);
     InitializeCriticalSection(&m->admit_lock);
+    InitializeCriticalSection(&m->ext_lock);
     admit_init(m);
     m->count = count;
     m->socks_slot = PF_NO_SLOT;
@@ -1442,6 +1597,11 @@ void pf_forward_stop(pf_forward_manager *m)
     if (m->initialized != NULL)
         SetEvent(m->initialized);
     InterlockedExchange(&m->socks_retiring, 1);
+    /* Refuse new external SOCKS5 hand-offs first: pf_ssh_stop() frees the
+       session and pf_forward_socks_attach() holds this lock while enqueuing. */
+    EnterCriticalSection(&m->ext_lock);
+    m->ext_stopping = 1;
+    LeaveCriticalSection(&m->ext_lock);
     /* Join the SOCKS thread first so it can never call into a freed pf_ssh.
        Its client list stays allocated: pf_ssh_stop() then delivers a result
        to every pending token, after which the list is freed here. */
@@ -1466,6 +1626,7 @@ void pf_forward_stop(pf_forward_manager *m)
     if (m->ssh != NULL)
         pf_ssh_stop(m->ssh);
     socks_conns_free(m);
+    ext_conns_free(m);
     local_conns_free(m);
     if (m->iocp != NULL)
         pf_iocp_stop(m->iocp);
@@ -1486,6 +1647,7 @@ void pf_forward_stop(pf_forward_manager *m)
         CloseHandle(m->local_stop);
     DeleteCriticalSection(&m->rules_lock);
     DeleteCriticalSection(&m->admit_lock);
+    DeleteCriticalSection(&m->ext_lock);
     free(m);
 }
 
@@ -1834,4 +1996,21 @@ unsigned pf_forward_socks_port(pf_forward_manager *m)
 unsigned pf_forward_active(pf_forward_manager *m)
 {
     return m != NULL ? (unsigned)InterlockedCompareExchange(&m->active, 0, 0) : 0;
+}
+
+int pf_forward_socks_stats(pf_forward_manager *m, unsigned *active,
+                           unsigned long long *to_target,
+                           unsigned long long *to_client)
+{
+    if (m == NULL)
+        return -1;
+    if (active != NULL)
+        *active = (unsigned)InterlockedCompareExchange(&m->ext_active, 0, 0);
+    if (to_target != NULL)
+        *to_target = (unsigned long long)InterlockedCompareExchange64(
+            &m->ext_to_remote, 0, 0);
+    if (to_client != NULL)
+        *to_client = (unsigned long long)InterlockedCompareExchange64(
+            &m->ext_to_local, 0, 0);
+    return 0;
 }

@@ -53,6 +53,17 @@ typedef enum {
     HIT_RULE_TAB_SOCKS,
     HIT_RULE_TAB_TERM,
     HIT_PAGE_SFTP,
+    HIT_PAGE_SOCKS_SERVER,
+    HIT_SOCKS_EXIT_SSH,
+    HIT_SOCKS_EXIT_DIRECT,
+    HIT_SOCKS_AUTH,
+    HIT_SOCKS_ENABLE,
+    HIT_SOCKS_APPLY,
+    HIT_SOCKS_FIELD_BIND,
+    HIT_SOCKS_FIELD_PORT,
+    HIT_SOCKS_FIELD_USER,
+    HIT_SOCKS_FIELD_PASS,
+    HIT_SOCKS_FIELD_ALLOW,
     HIT_RULE_ADD,
     HIT_RULE_TOGGLE,
     HIT_RULE_DELETE,
@@ -213,6 +224,27 @@ static int g_click_index = -1;
 static int g_rule_pending;
 static unsigned g_rule_seq_seen;
 static ULONGLONG g_rule_pending_ms;
+
+/* Standalone SOCKS5 server page (g_rule_tab == 4). Fields use a simple
+   append/backspace editor; they only hold addresses, ports and credentials. */
+enum {
+    SOCKS_FIELD_NONE = 0,
+    SOCKS_FIELD_BIND,
+    SOCKS_FIELD_PORT,
+    SOCKS_FIELD_USER,
+    SOCKS_FIELD_PASS,
+    SOCKS_FIELD_ALLOW
+};
+
+static int g_socks_focus;
+static wchar_t g_socks_bind[64];
+static wchar_t g_socks_port[8];
+static wchar_t g_socks_user[64];
+static wchar_t g_socks_password[128];
+static wchar_t g_socks_allow[512];
+static int g_socks_exit;   /* 0 SSH tunnel, 1 direct */
+static int g_socks_auth;   /* 0 none, 1 username/password */
+static int g_socks_enabled;
 
 /* Rule dialog state. */
 static HWND g_rule_dialog;
@@ -387,7 +419,7 @@ static void layout_window(void)
                  content_top + pf_ui_px(65));
     }
 
-    if (g_rule_tab == 2)
+    if (g_rule_tab == 2 || g_rule_tab == 4)
         rect_set(&g_layout.rules, stage_left, stage_top, stage_right, stage_bottom);
     rect_set(&g_layout.rules_head, g_layout.rules.left, g_layout.rules.top,
              g_layout.rules.right, g_layout.rules.top + pf_ui_px(44));
@@ -724,6 +756,223 @@ static unsigned parse_port(void)
     return (unsigned)value;
 }
 
+static wchar_t *socks_field_buffer(int field)
+{
+    switch (field) {
+    case SOCKS_FIELD_BIND:
+        return g_socks_bind;
+    case SOCKS_FIELD_PORT:
+        return g_socks_port;
+    case SOCKS_FIELD_USER:
+        return g_socks_user;
+    case SOCKS_FIELD_PASS:
+        return g_socks_password;
+    case SOCKS_FIELD_ALLOW:
+        return g_socks_allow;
+    default:
+        return NULL;
+    }
+}
+
+static size_t socks_field_capacity(int field)
+{
+    switch (field) {
+    case SOCKS_FIELD_BIND:
+        return sizeof(g_socks_bind) / sizeof(g_socks_bind[0]);
+    case SOCKS_FIELD_PORT:
+        return sizeof(g_socks_port) / sizeof(g_socks_port[0]);
+    case SOCKS_FIELD_USER:
+        return sizeof(g_socks_user) / sizeof(g_socks_user[0]);
+    case SOCKS_FIELD_PASS:
+        return sizeof(g_socks_password) / sizeof(g_socks_password[0]);
+    case SOCKS_FIELD_ALLOW:
+        return sizeof(g_socks_allow) / sizeof(g_socks_allow[0]);
+    default:
+        return 0;
+    }
+}
+
+static int socks_field_from_hit(pf_hit_id id)
+{
+    switch (id) {
+    case HIT_SOCKS_FIELD_BIND:
+        return SOCKS_FIELD_BIND;
+    case HIT_SOCKS_FIELD_PORT:
+        return SOCKS_FIELD_PORT;
+    case HIT_SOCKS_FIELD_USER:
+        return SOCKS_FIELD_USER;
+    case HIT_SOCKS_FIELD_PASS:
+        return SOCKS_FIELD_PASS;
+    case HIT_SOCKS_FIELD_ALLOW:
+        return SOCKS_FIELD_ALLOW;
+    default:
+        return SOCKS_FIELD_NONE;
+    }
+}
+
+static void socks_focus_field(int field)
+{
+    g_socks_focus = field;
+    field_reset_blink();
+    InvalidateRect(g_window, &g_layout.rules, FALSE);
+}
+
+static void socks_edit_char(wchar_t ch)
+{
+    wchar_t *text = socks_field_buffer(g_socks_focus);
+    size_t capacity = socks_field_capacity(g_socks_focus);
+    size_t length;
+
+    if (text == NULL || capacity == 0 || ch < 0x20)
+        return;
+    if (g_socks_focus == SOCKS_FIELD_PORT && (ch < L'0' || ch > L'9'))
+        return;
+    length = wcslen(text);
+    if (length + 1 >= capacity)
+        return;
+    text[length] = ch;
+    text[length + 1] = L'\0';
+    field_reset_blink();
+    InvalidateRect(g_window, &g_layout.rules, FALSE);
+}
+
+static void socks_edit_backspace(void)
+{
+    wchar_t *text = socks_field_buffer(g_socks_focus);
+    size_t length;
+
+    if (text == NULL)
+        return;
+    length = wcslen(text);
+    if (length == 0)
+        return;
+    text[length - 1] = L'\0';
+    field_reset_blink();
+    InvalidateRect(g_window, &g_layout.rules, FALSE);
+}
+
+static void socks_paste(void)
+{
+    wchar_t *text = socks_field_buffer(g_socks_focus);
+    size_t capacity = socks_field_capacity(g_socks_focus);
+    size_t length;
+    HANDLE data;
+    const wchar_t *clip;
+
+    if (text == NULL || capacity == 0 || !OpenClipboard(g_window))
+        return;
+    data = GetClipboardData(CF_UNICODETEXT);
+    clip = data != NULL ? (const wchar_t *)GlobalLock(data) : NULL;
+    if (clip != NULL) {
+        length = wcslen(text);
+        for (size_t i = 0; clip[i] != L'\0' && length + 1 < capacity; i++) {
+            wchar_t ch = clip[i];
+
+            if (ch < 0x20)
+                continue;
+            if (g_socks_focus == SOCKS_FIELD_PORT &&
+                (ch < L'0' || ch > L'9'))
+                continue;
+            text[length++] = ch;
+        }
+        text[length] = L'\0';
+        GlobalUnlock(data);
+        field_reset_blink();
+        InvalidateRect(g_window, &g_layout.rules, FALSE);
+    }
+    CloseClipboard();
+}
+
+static void socks_focus_step(int step)
+{
+    static const int order[] = {
+        SOCKS_FIELD_BIND, SOCKS_FIELD_PORT, SOCKS_FIELD_USER,
+        SOCKS_FIELD_PASS, SOCKS_FIELD_ALLOW
+    };
+    int index = 0;
+    int count = (int)(sizeof(order) / sizeof(order[0]));
+
+    for (int i = 0; i < count; i++) {
+        if (order[i] == g_socks_focus) {
+            index = i;
+            break;
+        }
+    }
+    index = (index + step + count) % count;
+    socks_focus_field(order[index]);
+}
+
+static void socks_page_apply(void)
+{
+    pf_socks_options options;
+    wchar_t *end = NULL;
+    unsigned long port = wcstoul(g_socks_port, &end, 10);
+
+    if (end == g_socks_port || *end != L'\0' || port == 0 || port > 65535) {
+        socks_focus_field(SOCKS_FIELD_PORT);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    if (g_socks_auth && g_socks_user[0] == L'\0') {
+        socks_focus_field(SOCKS_FIELD_USER);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    if (g_socks_auth && g_socks_password[0] == L'\0') {
+        socks_focus_field(SOCKS_FIELD_PASS);
+        MessageBeep(MB_ICONWARNING);
+        return;
+    }
+
+    memset(&options, 0, sizeof(options));
+    options.enabled = g_socks_enabled ? 1 : 0;
+    options.exit_mode = g_socks_exit;
+    options.auth_mode = g_socks_auth;
+    options.port = (unsigned short)port;
+    if (pf_wide_to_utf8(g_socks_bind, options.bind,
+                        sizeof(options.bind)) != 0)
+        options.bind[0] = '\0';
+    if (pf_wide_to_utf8(g_socks_user, options.username,
+                        sizeof(options.username)) != 0)
+        options.username[0] = '\0';
+    if (pf_wide_to_utf8(g_socks_password, options.password,
+                        sizeof(options.password)) != 0)
+        options.password[0] = '\0';
+    if (pf_wide_to_utf8(g_socks_allow, options.allow,
+                        sizeof(options.allow)) != 0)
+        options.allow[0] = '\0';
+    if (options.bind[0] == '\0')
+        snprintf(options.bind, sizeof(options.bind), "127.0.0.1");
+
+    if (pf_app_socks_server_apply(&options) != 0)
+        MessageBeep(MB_ICONWARNING);
+    SecureZeroMemory(&options, sizeof(options));
+    InvalidateRect(g_window, &g_layout.rules, FALSE);
+}
+
+static void socks_page_load(void)
+{
+    if (pf_utf8_to_wide(g_snap.socks_server_bind, g_socks_bind,
+                        sizeof(g_socks_bind) / sizeof(g_socks_bind[0])) != 0)
+        g_socks_bind[0] = L'\0';
+    if (g_socks_bind[0] == L'\0')
+        wcscpy(g_socks_bind, L"127.0.0.1");
+    _snwprintf(g_socks_port, 8, L"%u", (unsigned)g_snap.socks_server_port);
+    g_socks_port[7] = L'\0';
+    if (pf_utf8_to_wide(g_snap.socks_server_user, g_socks_user,
+                        sizeof(g_socks_user) / sizeof(g_socks_user[0])) != 0)
+        g_socks_user[0] = L'\0';
+    if (pf_utf8_to_wide(g_snap.socks_server_allow, g_socks_allow,
+                        sizeof(g_socks_allow) / sizeof(g_socks_allow[0])) != 0)
+        g_socks_allow[0] = L'\0';
+    g_socks_exit = g_snap.socks_server_exit == 1 ? 1 : 0;
+    g_socks_auth = g_snap.socks_server_auth != 0 ? 1 : 0;
+    g_socks_enabled = g_snap.socks_server_enabled != 0;
+    g_socks_password[0] = L'\0';
+    pf_app_get_socks_password(g_socks_password,
+                              sizeof(g_socks_password) / sizeof(g_socks_password[0]));
+}
+
 static void ui_ensure_loaded(void)
 {
     if (g_snap_loaded)
@@ -741,6 +990,7 @@ static void ui_ensure_loaded(void)
     g_password[0] = L'\0';
     pf_app_get_password(g_password,
                         sizeof(g_password) / sizeof(g_password[0]));
+    socks_page_load();
     for (int i = FIELD_HOST; i < FIELD_COUNT; i++)
         field_caret_to_end(i);
     pf_theme_apply((pf_theme_kind)g_snap.theme);
@@ -1796,7 +2046,7 @@ static int forward_local_page(void)
 
 static int rule_filtered_count(void)
 {
-    if (g_rule_tab == 2)
+    if (g_rule_tab == 2 || g_rule_tab == 4)
         return 0;
     if (g_rule_tab == 1)
         return rule_kind_count(PF_RULE_SOCKS);
@@ -1813,7 +2063,7 @@ static int rule_filtered_index(int visible)
                                                     : PF_RULE_FORWARD);
     int seen = 0;
 
-    if (g_rule_tab == 2)
+    if (g_rule_tab == 2 || g_rule_tab == 4)
         return -1;
     for (int i = 0; i < g_snap.rule_total && i < PF_CONFIG_MAX_RULES; i++) {
         if (g_snap.rules[i].rule.kind != kind)
@@ -3688,6 +3938,30 @@ static void ui_click_release(pf_hit_id id)
         else
             pf_log_write(PF_LOG_WARN, "没有可复制的日志");
         break;
+    case HIT_PAGE_SOCKS_SERVER:
+        g_rule_tab = 4;
+        g_terminal_focus = 0;
+        g_focus = FIELD_NONE;
+        g_socks_focus = SOCKS_FIELD_NONE;
+        layout_window();
+        break;
+    case HIT_SOCKS_EXIT_SSH:
+        g_socks_exit = 0;
+        break;
+    case HIT_SOCKS_EXIT_DIRECT:
+        g_socks_exit = 1;
+        break;
+    case HIT_SOCKS_AUTH:
+        g_socks_auth = !g_socks_auth;
+        if (g_socks_auth && g_socks_focus == SOCKS_FIELD_NONE)
+            g_socks_focus = SOCKS_FIELD_USER;
+        break;
+    case HIT_SOCKS_ENABLE:
+        g_socks_enabled = !g_socks_enabled;
+        break;
+    case HIT_SOCKS_APPLY:
+        socks_page_apply();
+        break;
     default:
         break;
     }
@@ -3702,7 +3976,13 @@ static int hit_in_rules(pf_hit_id id)
            id == HIT_RULE_TOGGLE || id == HIT_RULE_DELETE ||
            id == HIT_TERM_CMD || id == HIT_TERM_CONNECTION ||
            id == HIT_TERM_FONT || id == HIT_TERM_HIGHLIGHT ||
-           id == HIT_TERM_SCHEME || id == HIT_TERM_INIT_COLORS;
+           id == HIT_TERM_SCHEME || id == HIT_TERM_INIT_COLORS ||
+           id == HIT_PAGE_SOCKS_SERVER || id == HIT_SOCKS_EXIT_SSH ||
+           id == HIT_SOCKS_EXIT_DIRECT || id == HIT_SOCKS_AUTH ||
+           id == HIT_SOCKS_ENABLE || id == HIT_SOCKS_APPLY ||
+           id == HIT_SOCKS_FIELD_BIND || id == HIT_SOCKS_FIELD_PORT ||
+           id == HIT_SOCKS_FIELD_USER || id == HIT_SOCKS_FIELD_PASS ||
+           id == HIT_SOCKS_FIELD_ALLOW;
 }
 
 static int hit_in_console(pf_hit_id id)
@@ -3737,6 +4017,22 @@ static void ui_mouse_down(int x, int y)
         hide_settings_popup();
         g_pressed = HIT_NONE;
         return;
+    }
+
+    if (g_rule_tab == 4) {
+        int field = socks_field_from_hit(id);
+
+        if (field != SOCKS_FIELD_NONE) {
+            if (g_focus != FIELD_NONE) {
+                g_focus = FIELD_NONE;
+                InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
+            }
+            g_terminal_focus = 0;
+            socks_focus_field(field);
+            g_pressed = HIT_NONE;
+            return;
+        }
+        g_socks_focus = SOCKS_FIELD_NONE;
     }
 
     if (g_rule_tab == 2 && PtInRect(&g_term_scroll_track, (POINT){x,y})) {
@@ -3834,6 +4130,7 @@ static void ui_poll(void)
     int previous_rows;
     int details_changed;
     int hero_changed;
+    int socks_changed;
 
     ui_ensure_loaded();
     previous = g_snap.state;
@@ -3856,6 +4153,15 @@ static void ui_poll(void)
         strcmp(previous_detail, next.detail) != 0 ||
         g_snap.rule_bound != next.rule_bound ||
         previous_rows != next.rule_total || g_snap.active != next.active;
+    socks_changed =
+        g_snap.socks_server_listening != next.socks_server_listening ||
+        g_snap.socks_server_enabled != next.socks_server_enabled ||
+        g_snap.socks_server_active != next.socks_server_active ||
+        g_snap.socks_server_total != next.socks_server_total ||
+        g_snap.socks_server_rejected != next.socks_server_rejected ||
+        g_snap.socks_server_to_target != next.socks_server_to_target ||
+        g_snap.socks_server_to_client != next.socks_server_to_client ||
+        strcmp(g_snap.socks_server_detail, next.socks_server_detail) != 0;
     g_snap.state = next.state;
     g_snap.ssh_state = next.ssh_state;
     snprintf(g_snap.detail, sizeof(g_snap.detail), "%s", next.detail);
@@ -3883,6 +4189,25 @@ static void ui_poll(void)
     g_snap.password_lost = next.password_lost;
     g_snap.auth_mode = next.auth_mode;
     snprintf(g_snap.user, sizeof(g_snap.user), "%s", next.user);
+    g_snap.socks_server_enabled = next.socks_server_enabled;
+    g_snap.socks_server_listening = next.socks_server_listening;
+    g_snap.socks_server_exit = next.socks_server_exit;
+    g_snap.socks_server_auth = next.socks_server_auth;
+    snprintf(g_snap.socks_server_bind, sizeof(g_snap.socks_server_bind), "%s",
+             next.socks_server_bind);
+    g_snap.socks_server_port = next.socks_server_port;
+    snprintf(g_snap.socks_server_user, sizeof(g_snap.socks_server_user), "%s",
+             next.socks_server_user);
+    snprintf(g_snap.socks_server_allow, sizeof(g_snap.socks_server_allow), "%s",
+             next.socks_server_allow);
+    g_snap.socks_server_has_password = next.socks_server_has_password;
+    g_snap.socks_server_active = next.socks_server_active;
+    g_snap.socks_server_total = next.socks_server_total;
+    g_snap.socks_server_rejected = next.socks_server_rejected;
+    g_snap.socks_server_to_target = next.socks_server_to_target;
+    g_snap.socks_server_to_client = next.socks_server_to_client;
+    snprintf(g_snap.socks_server_detail, sizeof(g_snap.socks_server_detail),
+             "%s", next.socks_server_detail);
 
     if (previous != g_snap.state) {
         if (g_snap.state == PF_APP_FATAL ||
@@ -3912,6 +4237,8 @@ static void ui_poll(void)
     if (previous_seq != g_snap.rules_seq || previous_rows != g_snap.rule_total)
         InvalidateRect(g_window, &g_layout.rules, FALSE);
     if (g_tick % 10 == 0 && g_snap.rule_total > 0)
+        InvalidateRect(g_window, &g_layout.rules, FALSE);
+    if (g_rule_tab == 4 && socks_changed)
         InvalidateRect(g_window, &g_layout.rules, FALSE);
 
     if (g_tick % 10 == 0) {
@@ -3981,6 +4308,8 @@ static void ui_poll(void)
             g_term_cursor_on = !g_term_cursor_on;
             InvalidateRect(g_window, &g_layout.rules_body, FALSE);
         }
+        if (g_rule_tab == 4 && g_socks_focus != SOCKS_FIELD_NONE)
+            InvalidateRect(g_window, &g_layout.rules, FALSE);
     }
     if (hero_changed || (g_tick % 10 == 1 && app_online()))
         InvalidateRect(g_window, &g_layout.hero, FALSE);
@@ -5322,6 +5651,257 @@ static void draw_status(HDC dc)
                DT_NOPREFIX);
 }
 
+static void socks_format_bytes(wchar_t *out, size_t capacity,
+                               unsigned long long bytes)
+{
+    if (bytes < 1024ULL)
+        _snwprintf(out, capacity, L"%llu B", bytes);
+    else if (bytes < 1024ULL * 1024ULL)
+        _snwprintf(out, capacity, L"%.1f KB", (double)bytes / 1024.0);
+    else if (bytes < 1024ULL * 1024ULL * 1024ULL)
+        _snwprintf(out, capacity, L"%.1f MB",
+                   (double)bytes / (1024.0 * 1024.0));
+    else
+        _snwprintf(out, capacity, L"%.2f GB",
+                   (double)bytes / (1024.0 * 1024.0 * 1024.0));
+    if (capacity > 0)
+        out[capacity - 1] = L'\0';
+}
+
+/* Draws one input box and, when focused, the blinking caret at the end. */
+static void socks_input_box(HDC dc, RECT rc, int field,
+                            const wchar_t *placeholder, int mask)
+{
+    wchar_t hidden[130];
+    const wchar_t *shown;
+    int focused = g_socks_focus == field;
+
+    if (mask) {
+        size_t length = wcslen(g_socks_password);
+
+        if (length >= sizeof(hidden) / sizeof(hidden[0]))
+            length = sizeof(hidden) / sizeof(hidden[0]) - 1;
+        for (size_t i = 0; i < length; i++)
+            hidden[i] = 0x2022;
+        hidden[length] = L'\0';
+        shown = hidden;
+    } else {
+        shown = socks_field_buffer(field);
+    }
+    pf_ui_input(dc, rc, shown, placeholder, 1, focused);
+    if (focused && g_caret_on) {
+        int x = rc.left + pf_ui_px(10) +
+                pf_ui_text_width(dc, pf_theme_cur.connection_input, shown) +
+                pf_ui_px(1);
+
+        if (x < rc.right - pf_ui_px(8))
+            pf_ui_line(dc, x, rc.top + pf_ui_px(8), x,
+                       rc.bottom - pf_ui_px(8), pf_theme_cur.lime);
+    }
+}
+
+static void socks_label(HDC dc, RECT rc, const wchar_t *text, COLORREF color)
+{
+    pf_ui_text(dc, pf_theme_cur.body_sm, color, text, rc,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void socks_stat(HDC dc, RECT cell, const wchar_t *label,
+                       const wchar_t *value)
+{
+    RECT top = cell;
+    RECT bottom = cell;
+
+    top.bottom = top.top + pf_ui_px(16);
+    bottom.top = top.bottom + pf_ui_px(2);
+    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint, label, top,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    pf_ui_text(dc, pf_theme_cur.stat_sm, pf_theme_cur.text, value, bottom,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+               DT_NOPREFIX);
+}
+
+static void draw_socks_page(HDC dc)
+{
+    static const wchar_t *const exit_labels[2] = {L"SSH 隧道", L"本机直连"};
+    RECT card = g_layout.rules;
+    RECT head, badge, rc, strip, cell, seg, sw, input, hint;
+    int pad = pf_ui_px(18);
+    int gap = pf_ui_px(16);
+    int label_h = pf_ui_px(16);
+    int input_h = pf_ui_px(34);
+    int row_gap = pf_ui_px(14);
+    int col_w;
+    int left_x, right_x;
+    int y;
+    wchar_t text[64];
+    wchar_t traffic[32];
+    unsigned long long moved = g_snap.socks_server_to_target +
+                               g_snap.socks_server_to_client;
+
+    pf_ui_panel(dc, card);
+    col_w = (card.right - card.left - pad * 2 - gap) / 2;
+    left_x = card.left + pad;
+    right_x = left_x + col_w + gap;
+
+    /* Header: title, state badge, enable switch. */
+    rect_set(&head, left_x, card.top + pf_ui_px(13), card.right - pad,
+             card.top + pf_ui_px(47));
+    pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text, L"SOCKS5 服务",
+               head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    rect_set(&badge, head.left +
+                        pf_ui_text_width(dc, pf_theme_cur.body_semi,
+                                         L"SOCKS5 服务") + pf_ui_px(12),
+             head.top + pf_ui_px(7),
+             head.left + pf_ui_px(150), head.bottom - pf_ui_px(7));
+    if (g_snap.socks_server_listening)
+        pf_ui_badge(dc, badge, L"监听中", PF_BADGE_ON);
+    else if (g_snap.socks_server_enabled)
+        pf_ui_badge(dc, badge, L"启动失败", PF_BADGE_ERROR);
+    else
+        pf_ui_badge(dc, badge, L"未启用", PF_BADGE_GHOST);
+
+    rect_set(&sw, head.right - pf_ui_px(40), head.top + pf_ui_px(9),
+             head.right, head.bottom - pf_ui_px(9));
+    hit_add(HIT_SOCKS_ENABLE, sw);
+    pf_ui_switch(dc, sw, g_socks_enabled);
+    rect_set(&rc, sw.left - pf_ui_px(70), sw.top, sw.left - pf_ui_px(8),
+             sw.bottom);
+    socks_label(dc, rc, L"启用", pf_theme_cur.muted);
+
+    /* Statistics strip. */
+    rect_set(&strip, left_x, head.bottom + pf_ui_px(8), card.right - pad,
+             head.bottom + pf_ui_px(8) + pf_ui_px(74));
+    pf_ui_round(dc, strip, pf_theme_cur.radius_card, pf_theme_cur.panel_2,
+                pf_theme_cur.line);
+
+    _snwprintf(text, 64, L"%hs:%u", g_snap.socks_server_bind,
+               (unsigned)g_snap.socks_server_port);
+    text[63] = L'\0';
+    cell = strip;
+    cell.left += pf_ui_px(16);
+    cell.right = strip.left + (strip.right - strip.left) / 5;
+    socks_stat(dc, cell, L"服务地址", text);
+    cell = strip;
+    cell.left = strip.left + (strip.right - strip.left) / 5;
+    cell.right = strip.left + (strip.right - strip.left) * 2 / 5;
+    _snwprintf(text, 64, L"%u", g_snap.socks_server_active);
+    socks_stat(dc, cell, L"活跃连接", text);
+    cell.left = strip.left + (strip.right - strip.left) * 2 / 5;
+    cell.right = strip.left + (strip.right - strip.left) * 3 / 5;
+    _snwprintf(text, 64, L"%u", g_snap.socks_server_total);
+    socks_stat(dc, cell, L"累计连接", text);
+    cell.left = strip.left + (strip.right - strip.left) * 3 / 5;
+    cell.right = strip.left + (strip.right - strip.left) * 4 / 5;
+    _snwprintf(text, 64, L"%u", g_snap.socks_server_rejected);
+    socks_stat(dc, cell, L"拒绝", text);
+    cell.left = strip.left + (strip.right - strip.left) * 4 / 5;
+    cell.right = strip.right - pf_ui_px(16);
+    socks_format_bytes(traffic, 32, moved);
+    socks_stat(dc, cell, L"流量", traffic);
+
+    /* Row 0: bind address and port. */
+    y = strip.bottom + pf_ui_px(16);
+    rect_set(&rc, left_x, y, left_x + col_w, y + label_h);
+    socks_label(dc, rc, L"绑定地址", pf_theme_cur.muted);
+    rect_set(&input, left_x, rc.bottom + pf_ui_px(4), left_x + col_w,
+             rc.bottom + pf_ui_px(4) + input_h);
+    hit_add(HIT_SOCKS_FIELD_BIND, input);
+    socks_input_box(dc, input, SOCKS_FIELD_BIND, L"127.0.0.1", 0);
+    rect_set(&hint, input.left, input.bottom + pf_ui_px(2), input.right,
+             input.bottom + pf_ui_px(16));
+    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+               L"0.0.0.0 表示允许其它机器连接", hint,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    rect_set(&rc, right_x, y, right_x + col_w, y + label_h);
+    socks_label(dc, rc, L"端口", pf_theme_cur.muted);
+    rect_set(&input, right_x, rc.bottom + pf_ui_px(4),
+             right_x + pf_ui_px(120), rc.bottom + pf_ui_px(4) + input_h);
+    hit_add(HIT_SOCKS_FIELD_PORT, input);
+    socks_input_box(dc, input, SOCKS_FIELD_PORT, L"1080", 0);
+
+    /* Row 1: exit mode and authentication. */
+    y = input.bottom + pf_ui_px(16) + row_gap;
+    rect_set(&rc, left_x, y, left_x + col_w, y + label_h);
+    socks_label(dc, rc, L"出口方式", pf_theme_cur.muted);
+    rect_set(&seg, left_x, rc.bottom + pf_ui_px(4), left_x + pf_ui_px(220),
+             rc.bottom + pf_ui_px(4) + pf_ui_px(32));
+    {
+        RECT half = seg;
+
+        half.right = (seg.left + seg.right) / 2;
+        hit_add(HIT_SOCKS_EXIT_SSH, half);
+        half = seg;
+        half.left = (seg.left + seg.right) / 2;
+        hit_add(HIT_SOCKS_EXIT_DIRECT, half);
+    }
+    pf_ui_segment(dc, seg, exit_labels, 2, g_socks_exit ? 1 : 0);
+
+    rect_set(&rc, right_x, y, right_x + col_w, y + label_h);
+    socks_label(dc, rc, L"认证", pf_theme_cur.muted);
+    rect_set(&sw, right_x, rc.bottom + pf_ui_px(9), right_x + pf_ui_px(40),
+             rc.bottom + pf_ui_px(31));
+    hit_add(HIT_SOCKS_AUTH, sw);
+    pf_ui_switch(dc, sw, g_socks_auth);
+    rect_set(&rc, sw.right + pf_ui_px(10), sw.top, right_x + col_w, sw.bottom);
+    socks_label(dc, rc, L"用户名 / 密码（RFC 1929）", pf_theme_cur.muted);
+
+    /* Row 2: credentials. */
+    y = seg.bottom + pf_ui_px(16) + row_gap - pf_ui_px(8);
+    rect_set(&rc, left_x, y, left_x + col_w, y + label_h);
+    socks_label(dc, rc, L"用户名", pf_theme_cur.muted);
+    rect_set(&input, left_x, rc.bottom + pf_ui_px(4), left_x + col_w,
+             rc.bottom + pf_ui_px(4) + input_h);
+    if (g_socks_auth) {
+        hit_add(HIT_SOCKS_FIELD_USER, input);
+        socks_input_box(dc, input, SOCKS_FIELD_USER, L"可选", 0);
+    } else {
+        pf_ui_input(dc, input, g_socks_user, L"未启用认证", 1, 0);
+    }
+
+    rect_set(&rc, right_x, y, right_x + col_w, y + label_h);
+    socks_label(dc, rc, L"密码", pf_theme_cur.muted);
+    rect_set(&input, right_x, rc.bottom + pf_ui_px(4), right_x + col_w,
+             rc.bottom + pf_ui_px(4) + input_h);
+    if (g_socks_auth) {
+        hit_add(HIT_SOCKS_FIELD_PASS, input);
+        socks_input_box(dc, input, SOCKS_FIELD_PASS, L"必填", 1);
+    } else {
+        pf_ui_input(dc, input, L"", L"未启用认证", 1, 0);
+    }
+
+    /* Row 3: IP allow list. */
+    y = input.bottom + pf_ui_px(16) + row_gap - pf_ui_px(8);
+    rect_set(&rc, left_x, y, card.right - pad, y + label_h);
+    socks_label(dc, rc, L"IP 白名单", pf_theme_cur.muted);
+    rect_set(&input, left_x, rc.bottom + pf_ui_px(4), card.right - pad,
+             rc.bottom + pf_ui_px(4) + input_h);
+    hit_add(HIT_SOCKS_FIELD_ALLOW, input);
+    socks_input_box(dc, input, SOCKS_FIELD_ALLOW,
+                    L"留空允许所有来源；支持 IP 或 CIDR，逗号分隔", 0);
+
+    rect_set(&hint, input.left, input.bottom + pf_ui_px(3),
+             card.right - pad, input.bottom + pf_ui_px(19));
+    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+               L"示例：192.168.1.0/24, 10.0.0.5, 2001:db8::/32", hint,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    /* Footer: apply button. */
+    rect_set(&rc, card.right - pad - pf_ui_px(132),
+             card.bottom - pf_ui_px(14) - pf_ui_px(34),
+             card.right - pad, card.bottom - pf_ui_px(14));
+    hit_add(HIT_SOCKS_APPLY, rc);
+    pf_ui_button(dc, rc, L"保存并应用", PF_BUTTON_PRIMARY,
+                 control_part(HIT_SOCKS_APPLY));
+
+    rect_set(&hint, left_x, rc.top, rc.left - pf_ui_px(16), rc.bottom);
+    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+               L"SSH 隧道出口需要先连接会话；密码经 DPAPI 加密保存", hint,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+               DT_NOPREFIX);
+}
+
 static void draw_shell(HDC dc)
 {
     pf_ui_fill(dc, &g_layout.rail, pf_theme_cur.bg_soft);
@@ -5348,10 +5928,20 @@ static void draw_shell(HDC dc)
         tab.right = tab.left + pf_ui_px(92);
         hit_add(HIT_PAGE_SFTP, tab);
         pf_ui_button(dc, tab, L"SFTP", g_rule_tab == 3 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST, control_part(HIT_PAGE_SFTP));
+        tab.left = tab.right + pf_ui_px(8);
+        tab.right = tab.left + pf_ui_px(120);
+        hit_add(HIT_PAGE_SOCKS_SERVER, tab);
+        pf_ui_button(dc, tab, L"SOCKS5 服务",
+                     g_rule_tab == 4 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
+                     control_part(HIT_PAGE_SOCKS_SERVER));
     }
-    if (g_rule_tab < 2) draw_hero(dc);
-    if (g_rule_tab != 3) draw_rules(dc);
-    if (g_rule_tab < 2) draw_console(dc);
+    if (g_rule_tab == 4) {
+        draw_socks_page(dc);
+    } else {
+        if (g_rule_tab < 2) draw_hero(dc);
+        if (g_rule_tab != 3) draw_rules(dc);
+        if (g_rule_tab < 2) draw_console(dc);
+    }
     {
         RECT area = g_layout.stage;
         area.top = g_layout.page_tabs.bottom + pf_ui_px(12);
@@ -5796,7 +6386,8 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             GetCursorPos(&pt);
             ScreenToClient(window, &pt);
             hover_id = hit_find(pt.x, pt.y);
-            if (hit_is_field(hover_id) || hover_id == HIT_TERM_CMD) {
+            if (hit_is_field(hover_id) || hover_id == HIT_TERM_CMD ||
+                socks_field_from_hit(hover_id) != SOCKS_FIELD_NONE) {
                 SetCursor(LoadCursorW(NULL, IDC_IBEAM));
                 return TRUE;
             }
@@ -5818,6 +6409,10 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     }
     case WM_CHAR:
+        if (g_rule_tab == 4 && g_socks_focus != SOCKS_FIELD_NONE) {
+            socks_edit_char((wchar_t)wparam);
+            return 0;
+        }
         if (g_terminal_focus) {
             /* TranslateMessage can produce uppercase C/V for Ctrl+Shift shortcuts. */
             if ((GetKeyState(VK_CONTROL) & 0x8000) &&
@@ -5855,6 +6450,30 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_KEYDOWN:
+        if (g_rule_tab == 4 && g_socks_focus != SOCKS_FIELD_NONE) {
+            int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && wparam == 'V') {
+                socks_paste();
+                return 0;
+            }
+            switch (wparam) {
+            case VK_BACK:
+                socks_edit_backspace();
+                return 0;
+            case VK_TAB:
+                socks_focus_step(shift ? -1 : 1);
+                return 0;
+            case VK_ESCAPE:
+                socks_focus_field(SOCKS_FIELD_NONE);
+                return 0;
+            case VK_RETURN:
+                socks_page_apply();
+                return 0;
+            default:
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+        }
         if (g_terminal_focus) {
             int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             int ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;

@@ -73,6 +73,18 @@ unsigned pf_forward_bound_port(pf_forward_manager *manager, unsigned rule);
 /* SOCKS5 listen port, 0 when no SOCKS listener is running. */
 unsigned pf_forward_socks_port(pf_forward_manager *manager);
 unsigned pf_forward_active(pf_forward_manager *manager);
+
+/* Hands an accepted SOCKS5 client socket to the session for an SSH
+   direct-tcpip exit. On success (0) the manager owns the socket: it sends the
+   SOCKS success reply and relays through IOCP. On failure (-1) the caller
+   still owns the socket and must reply and close it. Any thread. */
+int pf_forward_socks_attach(pf_forward_manager *manager, SOCKET socket,
+                            const char *host, unsigned short port);
+/* Traffic of external SOCKS5 clients attached through the call above. Used by
+   the control thread to report SSH-exit statistics. 0 on success. */
+int pf_forward_socks_stats(pf_forward_manager *manager, unsigned *active,
+                           unsigned long long *to_target,
+                           unsigned long long *to_client);
 /* Replaces the local target of one forward rule (full index). The remote
    listener is untouched; connections already accepted keep the target they
    were opened with. Safe from any thread. 0 on success. */

@@ -60,6 +60,16 @@ typedef struct {
     int terminal_scheme; /* 0 graphite, 1 ocean */
     pf_auth_mode auth_mode; /* persisted credential mode; defaults to key */
 
+    /* Standalone SOCKS5 server (socks_server.c), independent of the rules. */
+    int socks_server_enabled;         /* defaults to 0 */
+    char socks_server_bind[64];       /* UTF-8, defaults to "127.0.0.1" */
+    unsigned short socks_server_port; /* defaults to 1080 */
+    int socks_server_exit;            /* 0 SSH tunnel, 1 direct from here */
+    int socks_server_auth;            /* 0 none, 1 username/password */
+    char socks_server_user[64];       /* UTF-8 */
+    char *socks_server_password;      /* UTF-8 heap, NULL when empty */
+    char socks_server_allow[512];     /* UTF-8 IP/CIDR list, empty = all */
+
     int rule_count;
     pf_rule rules[PF_CONFIG_MAX_RULES];
 

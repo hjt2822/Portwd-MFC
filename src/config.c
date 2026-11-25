@@ -296,6 +296,21 @@ static void set_password(pf_config *cfg, char *utf8_owned)
     cfg->password = utf8_owned;
 }
 
+static void set_socks_password(pf_config *cfg, char *utf8_owned)
+{
+    if (cfg->socks_server_password != NULL) {
+        pf_secure_zero(cfg->socks_server_password,
+                       strlen(cfg->socks_server_password));
+        free(cfg->socks_server_password);
+        cfg->socks_server_password = NULL;
+    }
+    if (utf8_owned != NULL && *utf8_owned == '\0') {
+        free(utf8_owned);
+        return;
+    }
+    cfg->socks_server_password = utf8_owned;
+}
+
 static void load_legacy_password(pf_config *cfg, const char *hex)
 {
     char *plain;
@@ -335,6 +350,24 @@ static void load_v2_password(pf_config *cfg, const char *b64)
         set_password(cfg, utf8);
 }
 
+static void load_socks_password(pf_config *cfg, const char *b64)
+{
+    unsigned char *plain = NULL;
+    size_t len = 0;
+    char *utf8;
+
+    if (b64 == NULL || *b64 == '\0')
+        return;
+    if (pf_dpapi_unprotect(b64, &plain, &len) != 0)
+        return;
+
+    utf8 = dup_range((const char *)plain, len);
+    pf_secure_zero(plain, len);
+    free(plain);
+    if (utf8 != NULL)
+        set_socks_password(cfg, utf8);
+}
+
 /* ------------------------------------------------------------------ */
 /* public API                                                         */
 /* ------------------------------------------------------------------ */
@@ -353,6 +386,9 @@ void pf_config_init(pf_config *cfg)
     cfg->auth_mode = PF_AUTH_KEY;
     set_string(cfg->user, sizeof(cfg->user), "root");
     set_string(cfg->socks_bind, sizeof(cfg->socks_bind), "127.0.0.1");
+    set_string(cfg->socks_server_bind, sizeof(cfg->socks_server_bind),
+               "127.0.0.1");
+    cfg->socks_server_port = 1080;
 }
 
 int pf_config_default_path(wchar_t *dst, size_t dst_cch)
@@ -502,6 +538,60 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
     if (v != NULL) {
         if (*v != '\0')
             set_string(cfg->socks_bind, sizeof(cfg->socks_bind), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServer");
+    if (v != NULL) {
+        cfg->socks_server_enabled = parse_bool(v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerBind");
+    if (v != NULL) {
+        if (*v != '\0')
+            set_string(cfg->socks_server_bind, sizeof(cfg->socks_server_bind),
+                       v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerPort");
+    if (v != NULL) {
+        unsigned short port = parse_port(v);
+        if (port != 0)
+            cfg->socks_server_port = port;
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerExit");
+    if (v != NULL) {
+        cfg->socks_server_exit =
+            (ascii_lower((unsigned char)v[0]) == 'd') ? 1 : 0;
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerAuth");
+    if (v != NULL) {
+        cfg->socks_server_auth =
+            (ascii_lower((unsigned char)v[0]) == 'p') ? 1 : 0;
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerUser");
+    if (v != NULL) {
+        set_string(cfg->socks_server_user, sizeof(cfg->socks_server_user), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerAllow");
+    if (v != NULL) {
+        set_string(cfg->socks_server_allow, sizeof(cfg->socks_server_allow), v);
+        free(v);
+    }
+
+    v = ini_get(text, PF_CONFIG_SECTION, "SocksServerPassEnc");
+    if (v != NULL) {
+        load_socks_password(cfg, v);
         free(v);
     }
 
@@ -656,6 +746,7 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
     wchar_t tmp_path[1024 + 8];
     FILE *f = NULL;
     char *b64 = NULL;
+    char *socks_b64 = NULL;
     char *key_utf8 = NULL;
     int i, rc = -1;
 
@@ -669,6 +760,18 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
     if (cfg->password != NULL && *cfg->password != '\0') {
         if (pf_dpapi_protect(cfg->password, strlen(cfg->password), &b64) != 0)
             return -1;
+    }
+    if (cfg->socks_server_password != NULL &&
+        *cfg->socks_server_password != '\0') {
+        if (pf_dpapi_protect(cfg->socks_server_password,
+                             strlen(cfg->socks_server_password),
+                             &socks_b64) != 0) {
+            if (b64 != NULL) {
+                pf_secure_zero(b64, strlen(b64));
+                free(b64);
+            }
+            return -1;
+        }
     }
 
     key_utf8 = pf_wide_to_utf8_dup(cfg->key_path);
@@ -693,12 +796,26 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
 
     if (b64 != NULL && write_line(f, "SSHPassEnc=%s\r\n", b64) != 0)
         goto out;
+    if (socks_b64 != NULL &&
+        write_line(f, "SocksServerPassEnc=%s\r\n", socks_b64) != 0)
+        goto out;
 
     if (write_line(f, "SSHPriKey=%s\r\n", key_utf8) != 0 ||
         write_line(f, "AuthMode=%s\r\n",
                    cfg->auth_mode == PF_AUTH_PASSWORD ? "password" : "key") !=
             0 ||
         write_line(f, "SocksBind=%s\r\n", cfg->socks_bind) != 0 ||
+        write_line(f, "SocksServer=%d\r\n", cfg->socks_server_enabled ? 1 : 0) !=
+            0 ||
+        write_line(f, "SocksServerBind=%s\r\n", cfg->socks_server_bind) != 0 ||
+        write_line(f, "SocksServerPort=%u\r\n",
+                   (unsigned)cfg->socks_server_port) != 0 ||
+        write_line(f, "SocksServerExit=%s\r\n",
+                   cfg->socks_server_exit ? "direct" : "ssh") != 0 ||
+        write_line(f, "SocksServerAuth=%s\r\n",
+                   cfg->socks_server_auth ? "password" : "none") != 0 ||
+        write_line(f, "SocksServerUser=%s\r\n", cfg->socks_server_user) != 0 ||
+        write_line(f, "SocksServerAllow=%s\r\n", cfg->socks_server_allow) != 0 ||
         write_line(f, "StartMinimized=%d\r\n", cfg->start_minimized ? 1 : 0) !=
             0 ||
         write_line(f, "AutoStart=%d\r\n", cfg->autostart ? 1 : 0) != 0 ||
@@ -771,6 +888,10 @@ out:
         pf_secure_zero(b64, strlen(b64));
         free(b64);
     }
+    if (socks_b64 != NULL) {
+        pf_secure_zero(socks_b64, strlen(socks_b64));
+        free(socks_b64);
+    }
     free(key_utf8);
     return rc;
 }
@@ -783,6 +904,12 @@ void pf_config_free(pf_config *cfg)
         pf_secure_zero(cfg->password, strlen(cfg->password));
         free(cfg->password);
         cfg->password = NULL;
+    }
+    if (cfg->socks_server_password != NULL) {
+        pf_secure_zero(cfg->socks_server_password,
+                       strlen(cfg->socks_server_password));
+        free(cfg->socks_server_password);
+        cfg->socks_server_password = NULL;
     }
     pf_secure_zero(cfg, sizeof(*cfg));
 }

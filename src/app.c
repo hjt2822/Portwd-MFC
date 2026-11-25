@@ -30,7 +30,8 @@ typedef enum {
     APP_CMD_SHELL_START,
     APP_CMD_SHELL_WRITE,
     APP_CMD_SHELL_INTERRUPT,
-    APP_CMD_SHELL_RESIZE
+    APP_CMD_SHELL_RESIZE,
+    APP_CMD_SOCKS_SERVER
 } app_cmd_kind;
 
 typedef struct {
@@ -45,7 +46,8 @@ typedef struct {
     char *exec_cmd; /* EXEC, owned copy */
     unsigned generation;
     size_t shell_length;
-    char *shell_input; /* SHELL_WRITE, owned copy */
+    char *shell_input;   /* SHELL_WRITE, owned copy */
+    pf_socks_options socks; /* SOCKS_SERVER, fixed buffers only */
 } app_cmd;
 
 /*
@@ -110,6 +112,7 @@ static int g_stop;
 static HANDLE g_thread;
 static pf_app_snapshot g_snap;
 static char *g_password_view;
+static char *g_socks_password_view;
 static HWND g_ui_window; /* main window for PF_WM_APP_TERM posts */
 
 /* Posts one terminal line to the UI. The GUI thread owns and frees the text. */
@@ -182,6 +185,25 @@ static void set_password_view(const char *utf8)
         free(g_password_view);
     }
     g_password_view = copy;
+    LeaveCriticalSection(&g_lock);
+}
+
+static void set_socks_password_view(const char *utf8)
+{
+    char *copy = NULL;
+
+    if (utf8 != NULL && *utf8 != '\0') {
+        copy = pf_utf8_dup(utf8);
+        if (copy == NULL)
+            return;
+    }
+
+    EnterCriticalSection(&g_lock);
+    if (g_socks_password_view != NULL) {
+        SecureZeroMemory(g_socks_password_view, strlen(g_socks_password_view));
+        free(g_socks_password_view);
+    }
+    g_socks_password_view = copy;
     LeaveCriticalSection(&g_lock);
 }
 
@@ -647,6 +669,7 @@ static void handle_connect(const app_cmd *cmd)
     }
 
     g_manager = manager;
+    pf_socks_server_set_forward(manager);
     g_state = PF_APP_CONNECTING;
     g_detail[0] = '\0';
     pf_log_write(PF_LOG_INFO, "SSH 会话启动：%s:%u，认证方式=%s，规则 %d 条",
@@ -664,6 +687,8 @@ static void handle_disconnect(void)
 
     g_state = PF_APP_STOPPING;
     pf_log_write(PF_LOG_INFO, "正在断开 SSH 会话…");
+    /* New SOCKS5 exits must fail rather than hand sockets to a dying session. */
+    pf_socks_server_set_forward(NULL);
     pf_forward_stop(g_manager);
     g_manager = NULL;
     clear_session();
@@ -839,6 +864,62 @@ static void sample_terminal(void)
     }
 }
 
+static void handle_socks_server(const app_cmd *cmd)
+{
+    pf_socks_options options = cmd->socks;
+    pf_socks_status status;
+
+    if (options.port == 0) {
+        pf_log_write(PF_LOG_WARN, "SOCKS5 服务端口无效，设置未应用");
+        return;
+    }
+    if (options.exit_mode != 0 && options.exit_mode != 1)
+        options.exit_mode = 0;
+    if (options.auth_mode != 0 && options.auth_mode != 1)
+        options.auth_mode = 0;
+    if (options.bind[0] == '\0')
+        copy_string(options.bind, sizeof(options.bind), "127.0.0.1");
+    if (options.auth_mode != 0 && options.username[0] == '\0') {
+        pf_log_write(PF_LOG_WARN, "SOCKS5 服务启用了认证但用户名为空，设置未应用");
+        return;
+    }
+    for (char *p = options.allow; *p != '\0'; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '\t')
+            *p = ' ';
+    }
+
+    g_config.socks_server_enabled = options.enabled ? 1 : 0;
+    copy_string(g_config.socks_server_bind, sizeof(g_config.socks_server_bind),
+                options.bind);
+    g_config.socks_server_port = options.port;
+    g_config.socks_server_exit = options.exit_mode;
+    g_config.socks_server_auth = options.auth_mode;
+    copy_string(g_config.socks_server_user, sizeof(g_config.socks_server_user),
+                options.username);
+    copy_string(g_config.socks_server_allow, sizeof(g_config.socks_server_allow),
+                options.allow);
+    if (g_config.socks_server_password != NULL) {
+        SecureZeroMemory(g_config.socks_server_password,
+                         strlen(g_config.socks_server_password));
+        free(g_config.socks_server_password);
+        g_config.socks_server_password = NULL;
+    }
+    if (options.password[0] != '\0')
+        g_config.socks_server_password = pf_utf8_dup(options.password);
+    set_socks_password_view(g_config.socks_server_password);
+    save_config();
+
+    if (!options.enabled) {
+        pf_socks_server_stop();
+        pf_log_write(PF_LOG_INFO, "SOCKS5 服务已停用");
+        return;
+    }
+    if (pf_socks_server_start(&options, g_manager) != 0) {
+        pf_socks_server_get_status(&status);
+        pf_log_write(PF_LOG_ERROR, "SOCKS5 服务启动失败：%s", status.detail);
+    }
+}
+
 static void handle_command(app_cmd *cmd)
 {
     switch (cmd->kind) {
@@ -914,6 +995,9 @@ static void handle_command(app_cmd *cmd)
         g_terminal_rows = cmd->rows;
         if (g_terminal_ssh != NULL)
             pf_ssh_shell_resize(g_terminal_ssh, cmd->cols, cmd->rows);
+        break;
+    case APP_CMD_SOCKS_SERVER:
+        handle_socks_server(cmd);
         break;
     }
     cmd_clear(cmd);
@@ -1027,6 +1111,47 @@ static void publish_snapshot(void)
         g_config.socks_bind[0] != '\0' &&
         strcmp(g_config.socks_bind, "127.0.0.1") != 0 &&
         strcmp(g_config.socks_bind, "localhost") != 0;
+
+    {
+        pf_socks_status ss;
+
+        pf_socks_server_get_status(&ss);
+        /* SSH exits are owned by the session; merge its live counters. Safe
+           here because this runs on the control thread, which owns g_manager. */
+        if (ss.listening && ss.exit_mode == 0 && g_manager != NULL) {
+            unsigned active = 0;
+            unsigned long long to_target = 0;
+            unsigned long long to_client = 0;
+
+            if (pf_forward_socks_stats(g_manager, &active, &to_target,
+                                       &to_client) == 0) {
+                ss.active = active;
+                ss.to_target = to_target;
+                ss.to_client = to_client;
+            }
+        }
+        snap.socks_server_enabled = g_config.socks_server_enabled;
+        snap.socks_server_listening = ss.listening;
+        snap.socks_server_exit = g_config.socks_server_exit;
+        snap.socks_server_auth = g_config.socks_server_auth;
+        copy_string(snap.socks_server_bind, sizeof(snap.socks_server_bind),
+                    g_config.socks_server_bind);
+        snap.socks_server_port = g_config.socks_server_port;
+        copy_string(snap.socks_server_user, sizeof(snap.socks_server_user),
+                    g_config.socks_server_user);
+        copy_string(snap.socks_server_allow, sizeof(snap.socks_server_allow),
+                    g_config.socks_server_allow);
+        snap.socks_server_has_password =
+            g_config.socks_server_password != NULL &&
+            g_config.socks_server_password[0] != '\0';
+        snap.socks_server_active = ss.active;
+        snap.socks_server_total = ss.total;
+        snap.socks_server_rejected = ss.rejected;
+        snap.socks_server_to_target = ss.to_target;
+        snap.socks_server_to_client = ss.to_client;
+        copy_string(snap.socks_server_detail,
+                    sizeof(snap.socks_server_detail), ss.detail);
+    }
     copy_string(snap.host, sizeof(snap.host), g_config.host);
     snap.port = g_config.port;
     copy_string(snap.user, sizeof(snap.user), g_config.user);
@@ -1087,6 +1212,8 @@ static unsigned __stdcall control_thread(void *arg)
         pf_forward_stop(g_manager);
         g_manager = NULL;
     }
+    pf_socks_server_set_forward(NULL);
+    pf_socks_server_stop();
     handle_terminal_disconnect();
     pf_sftp_disconnect();
     save_config();
@@ -1160,6 +1287,32 @@ int pf_app_init(HWND window)
     InitializeConditionVariable(&g_cv);
     memset(&g_snap, 0, sizeof(g_snap));
     set_password_view(g_config.password);
+    set_socks_password_view(g_config.socks_server_password);
+
+    if (g_config.socks_server_enabled) {
+        pf_socks_options options;
+
+        memset(&options, 0, sizeof(options));
+        options.enabled = 1;
+        options.exit_mode = g_config.socks_server_exit;
+        options.auth_mode = g_config.socks_server_auth;
+        options.port = g_config.socks_server_port;
+        copy_string(options.bind, sizeof(options.bind),
+                    g_config.socks_server_bind);
+        copy_string(options.username, sizeof(options.username),
+                    g_config.socks_server_user);
+        if (g_config.socks_server_password != NULL)
+            copy_string(options.password, sizeof(options.password),
+                        g_config.socks_server_password);
+        copy_string(options.allow, sizeof(options.allow),
+                    g_config.socks_server_allow);
+        if (pf_socks_server_start(&options, NULL) != 0) {
+            pf_socks_status status;
+
+            pf_socks_server_get_status(&status);
+            pf_log_write(PF_LOG_WARN, "SOCKS5 服务启动失败：%s", status.detail);
+        }
+    }
     publish_snapshot();
 
     g_thread = (HANDLE)_beginthreadex(NULL, 0, control_thread, NULL, 0,
@@ -1195,6 +1348,11 @@ void pf_app_shutdown(void)
         SecureZeroMemory(g_password_view, strlen(g_password_view));
         free(g_password_view);
         g_password_view = NULL;
+    }
+    if (g_socks_password_view != NULL) {
+        SecureZeroMemory(g_socks_password_view, strlen(g_socks_password_view));
+        free(g_socks_password_view);
+        g_socks_password_view = NULL;
     }
     if (have_lock)
         DeleteCriticalSection(&g_lock);
@@ -1234,6 +1392,45 @@ int pf_app_get_password(wchar_t *dst, size_t dst_cch)
     }
     LeaveCriticalSection(&g_lock);
     return rc;
+}
+
+int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch)
+{
+    int rc = 1;
+
+    if (dst == NULL || dst_cch == 0)
+        return -1;
+    dst[0] = L'\0';
+
+    EnterCriticalSection(&g_lock);
+    if (g_socks_password_view != NULL && g_socks_password_view[0] != '\0') {
+        rc = pf_utf8_to_wide(g_socks_password_view, dst, dst_cch);
+        if (rc != 0) {
+            dst[0] = L'\0';
+            rc = -1;
+        } else {
+            rc = 0;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return rc;
+}
+
+int pf_app_socks_server_apply(const pf_socks_options *options)
+{
+    app_cmd cmd;
+
+    if (options == NULL || options->port == 0)
+        return -1;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = APP_CMD_SOCKS_SERVER;
+    cmd.socks = *options;
+    if (queue_push(&cmd) != 0) {
+        pf_log_write(PF_LOG_WARN, "命令队列已满，SOCKS5 设置未应用");
+        return -1;
+    }
+    return 0;
 }
 
 int pf_app_connect(const pf_app_credentials *creds)
