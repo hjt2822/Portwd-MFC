@@ -65,7 +65,6 @@ typedef struct {
     char socks_server_bind[64];       /* UTF-8, defaults to "127.0.0.1" */
     unsigned short socks_server_port; /* defaults to 1080 */
     int socks_server_exit;            /* 0 SSH tunnel, 1 direct from here */
-    int socks_prefer_ipv6;            /* SOCKS5 exits prefer IPv6 (all paths) */
     int socks_server_auth;            /* 0 none, 1 username/password */
     char socks_server_user[64];       /* UTF-8 */
     char *socks_server_password;      /* UTF-8 heap, NULL when empty */

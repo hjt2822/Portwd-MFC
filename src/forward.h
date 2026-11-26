@@ -80,13 +80,6 @@ unsigned pf_forward_active(pf_forward_manager *manager);
    still owns the socket and must reply and close it. Any thread. */
 int pf_forward_socks_attach(pf_forward_manager *manager, SOCKET socket,
                             const char *host, unsigned short port);
-/* Toggles IPv6-preferred targets for every SOCKS5 SSH exit. When enabled,
-   domain targets are resolved AAAA-first on this machine and the numeric IPv6
-   address is sent in the direct-tcpip request, so the server cannot fall back
-   to IPv4; IPv4 literals and names without AAAA keep the old behavior.
-   Applies to rule rows and to clients handed over by socks_server.c.
-   Any thread. */
-void pf_forward_set_prefer_ipv6(pf_forward_manager *manager, int enable);
 /* Traffic of external SOCKS5 clients attached through the call above. Used by
    the control thread to report SSH-exit statistics. 0 on success. */
 int pf_forward_socks_stats(pf_forward_manager *manager, unsigned *active,

@@ -92,7 +92,6 @@ typedef struct {
     int socks_server_enabled;
     int socks_server_listening;
     int socks_server_exit;
-    int socks_prefer_ipv6;
     int socks_server_auth;
     char socks_server_bind[64];
     unsigned short socks_server_port;

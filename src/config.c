@@ -570,12 +570,6 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
         free(v);
     }
 
-    v = ini_get(text, PF_CONFIG_SECTION, "SocksPreferIpv6");
-    if (v != NULL) {
-        cfg->socks_prefer_ipv6 = parse_bool(v);
-        free(v);
-    }
-
     v = ini_get(text, PF_CONFIG_SECTION, "SocksServerAuth");
     if (v != NULL) {
         cfg->socks_server_auth =
@@ -818,8 +812,6 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
                    (unsigned)cfg->socks_server_port) != 0 ||
         write_line(f, "SocksServerExit=%s\r\n",
                    cfg->socks_server_exit ? "direct" : "ssh") != 0 ||
-        write_line(f, "SocksPreferIpv6=%d\r\n",
-                   cfg->socks_prefer_ipv6 ? 1 : 0) != 0 ||
         write_line(f, "SocksServerAuth=%s\r\n",
                    cfg->socks_server_auth ? "password" : "none") != 0 ||
         write_line(f, "SocksServerUser=%s\r\n", cfg->socks_server_user) != 0 ||

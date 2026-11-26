@@ -57,7 +57,6 @@ typedef enum {
     HIT_SOCKS_EXIT_SSH,
     HIT_SOCKS_EXIT_DIRECT,
     HIT_SOCKS_AUTH,
-    HIT_SOCKS_IPV6,
     HIT_SOCKS_ENABLE,
     HIT_SOCKS_APPLY,
     HIT_SOCKS_FIELD_BIND,
@@ -244,7 +243,6 @@ static wchar_t g_socks_user[64];
 static wchar_t g_socks_password[128];
 static wchar_t g_socks_allow[512];
 static int g_socks_exit;   /* 0 SSH tunnel, 1 direct */
-static int g_socks_ipv6;   /* prefer IPv6 for every SOCKS5 exit */
 static int g_socks_auth;   /* 0 none, 1 username/password */
 static int g_socks_enabled;
 
@@ -929,7 +927,6 @@ static void socks_page_apply(void)
     memset(&options, 0, sizeof(options));
     options.enabled = g_socks_enabled ? 1 : 0;
     options.exit_mode = g_socks_exit;
-    options.prefer_ipv6 = g_socks_ipv6;
     options.auth_mode = g_socks_auth;
     options.port = (unsigned short)port;
     if (pf_wide_to_utf8(g_socks_bind, options.bind,
@@ -969,7 +966,6 @@ static void socks_page_load(void)
                         sizeof(g_socks_allow) / sizeof(g_socks_allow[0])) != 0)
         g_socks_allow[0] = L'\0';
     g_socks_exit = g_snap.socks_server_exit == 1 ? 1 : 0;
-    g_socks_ipv6 = g_snap.socks_prefer_ipv6 != 0;
     g_socks_auth = g_snap.socks_server_auth != 0 ? 1 : 0;
     g_socks_enabled = g_snap.socks_server_enabled != 0;
     g_socks_password[0] = L'\0';
@@ -3960,9 +3956,6 @@ static void ui_click_release(pf_hit_id id)
         if (g_socks_auth && g_socks_focus == SOCKS_FIELD_NONE)
             g_socks_focus = SOCKS_FIELD_USER;
         break;
-    case HIT_SOCKS_IPV6:
-        g_socks_ipv6 = !g_socks_ipv6;
-        break;
     case HIT_SOCKS_ENABLE:
         g_socks_enabled = !g_socks_enabled;
         break;
@@ -3986,7 +3979,6 @@ static int hit_in_rules(pf_hit_id id)
            id == HIT_TERM_SCHEME || id == HIT_TERM_INIT_COLORS ||
            id == HIT_PAGE_SOCKS_SERVER || id == HIT_SOCKS_EXIT_SSH ||
            id == HIT_SOCKS_EXIT_DIRECT || id == HIT_SOCKS_AUTH ||
-           id == HIT_SOCKS_IPV6 ||
            id == HIT_SOCKS_ENABLE || id == HIT_SOCKS_APPLY ||
            id == HIT_SOCKS_FIELD_BIND || id == HIT_SOCKS_FIELD_PORT ||
            id == HIT_SOCKS_FIELD_USER || id == HIT_SOCKS_FIELD_PASS ||
@@ -5883,19 +5875,6 @@ static void draw_socks_page(HDC dc)
     y = input.bottom + pf_ui_px(16) + row_gap - pf_ui_px(8);
     rect_set(&rc, left_x, y, card.right - pad, y + label_h);
     socks_label(dc, rc, L"IP 白名单", pf_theme_cur.muted);
-    {
-        RECT v6sw, v6label;
-        int sw_h = pf_ui_px(22);
-
-        rect_set(&v6sw, card.right - pad - pf_ui_px(40),
-                 y + (label_h - sw_h) / 2, card.right - pad,
-                 y + (label_h - sw_h) / 2 + sw_h);
-        hit_add(HIT_SOCKS_IPV6, v6sw);
-        pf_ui_switch(dc, v6sw, g_socks_ipv6);
-        rect_set(&v6label, v6sw.left - pf_ui_px(150), v6sw.top,
-                 v6sw.left - pf_ui_px(8), v6sw.bottom);
-        socks_label(dc, v6label, L"优先 IPv6 出口", pf_theme_cur.muted);
-    }
     rect_set(&input, left_x, rc.bottom + pf_ui_px(4), card.right - pad,
              rc.bottom + pf_ui_px(4) + input_h);
     hit_add(HIT_SOCKS_FIELD_ALLOW, input);

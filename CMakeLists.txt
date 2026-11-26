@@ -47,7 +47,7 @@ else()
         "${PF_ZLIB_INCLUDE}")
     target_link_libraries(pf_deps INTERFACE
         "${PF_LIBSSH}" "${PF_LIBMBEDTLS}" "${PF_LIBMBEDX509}" "${PF_LIBMBEDCRYPTO}" "${PF_LIBZ}"
-        ws2_32 winmm crypt32 bcrypt advapi32 user32 gdi32 shell32 ole32 comctl32 uuid iphlpapi dnsapi)
+        ws2_32 winmm crypt32 bcrypt advapi32 user32 gdi32 shell32 ole32 comctl32 uuid iphlpapi)
     # The MinGW toolchain is a posix-threads build; without -static the binary
     # depends on libwinpthread-1.dll.
     target_link_options(pf_deps INTERFACE -static)

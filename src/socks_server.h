@@ -26,7 +26,6 @@ typedef struct pf_forward_manager pf_forward_manager;
 typedef struct {
     int enabled;
     int exit_mode;    /* 0 = SSH tunnel, 1 = direct from this machine */
-    int prefer_ipv6;  /* resolve/connect targets over IPv6 first */
     int auth_mode;    /* 0 = no authentication, 1 = RFC 1929 */
     char bind[64];    /* UTF-8 numeric address; empty -> 127.0.0.1 */
     unsigned short port;

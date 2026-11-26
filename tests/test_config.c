@@ -189,7 +189,6 @@ int main(void)
     cfg.terminal_highlight = 0;
     cfg.terminal_scheme = 1;
     cfg.start_minimized = 1;
-    cfg.socks_prefer_ipv6 = 1;
     check(pf_config_save(&cfg, g_ini) == 0, "save unicode");
     pf_config_free(&cfg);
 
@@ -201,7 +200,6 @@ int main(void)
     check(wcscmp(cfg.key_path, L"C:\\\x5BC6\x94A5\\id_ed25519") == 0,
           "unicode key path roundtrip");
     check(cfg.start_minimized == 1, "start_minimized roundtrip");
-    check(cfg.socks_prefer_ipv6 == 1, "socks prefer ipv6 roundtrip");
     check(wcscmp(cfg.terminal_font, L"Cascadia Mono") == 0 &&
               cfg.terminal_font_px == 16,
           "terminal font settings roundtrip");
