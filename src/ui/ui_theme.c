@@ -15,6 +15,26 @@ pf_theme pf_theme_cur;
 static HWND g_theme_window;
 static pf_theme_kind g_theme_kind = PF_THEME_LIGHT;
 
+/* One reusable back buffer. The shell repaints small regions on every hover
+   step, so keeping a DC and bitmap around avoids per-paint GDI allocation.
+   It only grows and belongs to the UI thread. */
+static HDC g_buffer_dc;
+static HBITMAP g_buffer_bitmap;
+static int g_buffer_width;
+static int g_buffer_height;
+
+static void release_buffer_cache(void)
+{
+    if (g_buffer_bitmap != NULL)
+        DeleteObject(g_buffer_bitmap);
+    if (g_buffer_dc != NULL)
+        DeleteDC(g_buffer_dc);
+    g_buffer_bitmap = NULL;
+    g_buffer_dc = NULL;
+    g_buffer_width = 0;
+    g_buffer_height = 0;
+}
+
 static void apply_frame(pf_theme_kind kind)
 {
     DWORD dark = (kind == PF_THEME_LIGHT) ? 0 : 1;
@@ -321,6 +341,7 @@ int pf_ui_px(int logical)
 
 void pf_theme_shutdown(void)
 {
+    release_buffer_cache();
     DeleteObject(pf_theme_cur.body);
     DeleteObject(pf_theme_cur.body_sm);
     DeleteObject(pf_theme_cur.body_semi);
@@ -412,7 +433,7 @@ void pf_ui_panel(HDC dc, RECT rc)
     hi = rc;
     hi.left += 1;
     hi.right -= 1;
-    hi.bottom = hi.top + 2;
+    hi.bottom = hi.top + pf_ui_px(2);
     pf_ui_fill(dc, &hi, pf_theme_cur.panel_hi);
 }
 
@@ -438,16 +459,30 @@ int pf_ui_buffer_begin(HDC target, const RECT *area, COLORREF background,
     if (buffer->width <= 0 || buffer->height <= 0)
         return 0;
     buffer->target = target;
-    buffer->dc = CreateCompatibleDC(target);
-    if (buffer->dc == NULL)
-        return 0;
-    buffer->bitmap = CreateCompatibleBitmap(target, buffer->width, buffer->height);
-    if (buffer->bitmap == NULL) {
-        DeleteDC(buffer->dc);
-        buffer->dc = NULL;
-        return 0;
+    if (g_buffer_dc == NULL) {
+        g_buffer_dc = CreateCompatibleDC(target);
+        if (g_buffer_dc == NULL)
+            return 0;
     }
-    buffer->old_bitmap = SelectObject(buffer->dc, buffer->bitmap);
+    if (g_buffer_bitmap == NULL || g_buffer_width < buffer->width ||
+        g_buffer_height < buffer->height) {
+        int width = buffer->width > g_buffer_width ? buffer->width
+                                                   : g_buffer_width;
+        int height = buffer->height > g_buffer_height ? buffer->height
+                                                      : g_buffer_height;
+        HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+
+        if (bitmap == NULL)
+            return 0;
+        if (g_buffer_bitmap != NULL)
+            DeleteObject(g_buffer_bitmap);
+        g_buffer_bitmap = bitmap;
+        g_buffer_width = width;
+        g_buffer_height = height;
+    }
+    buffer->dc = g_buffer_dc;
+    buffer->bitmap = g_buffer_bitmap;
+    buffer->old_bitmap = SelectObject(buffer->dc, g_buffer_bitmap);
     SetBkMode(buffer->dc, TRANSPARENT);
     brush = CreateSolidBrush(background);
     if (brush != NULL) {
@@ -465,7 +500,5 @@ void pf_ui_buffer_end(pf_ui_buffer *buffer, const RECT *area)
     BitBlt(buffer->target, area->left, area->top, buffer->width,
            buffer->height, buffer->dc, 0, 0, SRCCOPY);
     SelectObject(buffer->dc, buffer->old_bitmap);
-    DeleteObject(buffer->bitmap);
-    DeleteDC(buffer->dc);
     memset(buffer, 0, sizeof(*buffer));
 }

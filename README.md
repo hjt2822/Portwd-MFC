@@ -51,7 +51,7 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 
 | 文件 | 作用 |
 |---|---|
-| `CMakeLists.txt` | 构建定义：pf_core 静态库、portfwd GUI、全部测试与手工工具；MinGW/MSVC 双分支 |
+| `CMakeLists.txt` | 构建定义：pf_core 静态库、正式 GUI、可选回归测试与回环工具；MinGW/MSVC 双分支 |
 | `DESIGN.md` | 架构决策、线程所有权规则、里程碑与历次验收记录（最完整的项目文档） |
 | `cfg.ini` | 已跟踪的本机配置，可能含连接信息及用户绑定密文；发布前需检查，不应直接当作公开样例 |
 | `README.md` | 本文件 |
@@ -85,7 +85,12 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 | `ui_tray.c/.h` | 托盘图标与菜单、气泡、`TaskbarCreated` 重建、HKCU Run 自启写入 |
 | `ui_sftp.c/.h` | SFTP 面板：原生 ListView + 自绘主题、路径栏、上传/下载对话框（下载必经另存为，不把远端名当本地路径） |
 
-### tests/ — 测试（12 项 CTest + 手工工具）
+### tests/ — 自动化回归测试（默认不构建）
+
+默认构建只生成正式程序。需要回归测试时，配置时添加 `-DBUILD_TESTING=ON`，构建后使用 `ctest --test-dir <构建目录> --output-on-failure`。需要本地 GUI 验证用的回环 SSH 模拟器时，添加 `-DPF_BUILD_TOOLS=ON`。
+
+早期探针、一次性界面预览、配置诊断和真实服务器验收工具已清理；历史设计与审计文档中的记录仅供追溯。
+
 
 | 文件 | 作用 |
 |---|---|
@@ -99,17 +104,12 @@ MinGW 用 `third_party/{libssh,mbedtls,zlib}` 预编译库；MSVC 由 `cmake/thi
 | `test_config.c` | INI 解析、旧 RC4 迁移、DPAPI 往返、跨机密文拒绝、Unicode 密码 |
 | `test_dpapi.c` `test_legacy_rc4.c` `test_util.c` `test_log.c` | 对应单元测试 |
 | `test_terminal.c` `test_terminal_highlight.c` | 终端回滚/尺寸/着色 |
-| `probe_ssh.c` | M0 探针：ed25519 加载与会话配置（注册为可执行，非 CTest） |
-| `sftp_ui_preview.c` | SFTP UI 截图预览工具（自带 stub，不连网），未注册 CTest |
 
-### tools/ — 手工验收与依赖构建
+### tools/ — 回环验收与依赖构建
 
 | 文件 | 作用 |
 |---|---|
 | `build_deps.sh` | 从官方源码构建 zlib/mbedTLS/libssh 静态库（MinGW；固定版本号，无哈希校验） |
-| `real_check.c` | 真实服务器命令行验收：凭据只从 `PF_TEST_*` 环境变量读取，不落盘 |
-| `ssh_test_gui.c/.rc/.manifest` | 真实服务器 GUI 验收工具（密码只在编辑框与零化副本中） |
-| `inspect_config.c` | cfg.ini 解析诊断（不打印密码本身） |
 | `mock_run.c` | 启动 mock sshd 供 GUI 手工验收（内置测试口令 s3cret，仅回环） |
 
 ### ui/ — 界面实施计划

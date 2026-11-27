@@ -3,6 +3,10 @@
 
 #include <wchar.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Thread-safe file log. Every line is written immediately so a crash or a
  * forced exit does not lose the tail. The file rotates once at startup when
@@ -39,5 +43,9 @@ void pf_log_set_level(pf_log_level min_level);
 void pf_log_write(pf_log_level level, const char *fmt, ...);
 
 const char *pf_log_level_name(pf_log_level level);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* PF_LOG_H */

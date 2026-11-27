@@ -15,12 +15,44 @@ function(pf_dep_extract dir_name archive_name)
     endif()
 endfunction()
 
+# mbedtls keeps its test and code-generation helpers in the `framework`
+# submodule. The release archive contains that directory empty, while the
+# top-level CMakeLists.txt refuses to configure without framework/CMakeLists.txt.
+# The snapshot below is the submodule commit recorded by the mbedtls v3.6.7 tag
+# (Mbed-TLS/mbedtls-framework @ dde0c4a). It is only needed at configure time.
+function(pf_dep_mbedtls_framework)
+    if(NOT EXISTS "${PF_DEPS_BIN}/mbedtls-3.6.7/framework/CMakeLists.txt")
+        file(ARCHIVE_EXTRACT
+             INPUT "${PF_DEPS_SRC}/mbedtls-framework-dde0c4a.tar.gz"
+             DESTINATION "${PF_DEPS_BIN}/mbedtls-framework")
+        file(REMOVE_RECURSE "${PF_DEPS_BIN}/mbedtls-3.6.7/framework")
+        file(RENAME
+             "${PF_DEPS_BIN}/mbedtls-framework/mbedtls-framework-dde0c4a0e448a0552f18817dcea633bb851fd288"
+             "${PF_DEPS_BIN}/mbedtls-3.6.7/framework")
+    endif()
+endfunction()
+
 pf_dep_extract(zlib-1.3.1 zlib-1.3.1.tar.gz)
 pf_dep_extract(mbedtls-3.6.7 mbedtls-3.6.7.tar.gz)
+pf_dep_mbedtls_framework()
+
+# MBEDTLS_THREADING_ALT (see mbedtls_msvc_config.h) requires the application
+# to define mbedtls_threading_mutex_t in its own "threading_alt.h". mbedTLS
+# includes that header relative to its own threading.h, so it has to live in
+# the extracted include directory to be visible to both mbedTLS and libssh.
+file(COPY "${PROJECT_SOURCE_DIR}/cmake/mbedtls_alt/threading_alt.h"
+     DESTINATION "${PF_DEPS_BIN}/mbedtls-3.6.7/include/mbedtls")
 pf_dep_extract(libssh-mirror-libssh-0.11.3 libssh-0.11.3.tar.gz)
 
 # Static libraries only, and no per-config directory in the dependencies.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+# `portfwd` has no install rules of its own; the dependencies are linked
+# statically. libssh nevertheless declares install(EXPORT libssh-config ...)
+# for the `ssh` target it links against mbedtls targets that live outside that
+# export set, which aborts generation. Skipping install rule generation avoids
+# the export validation and produces no cmake_install.cmake for this build.
+set(CMAKE_SKIP_INSTALL_RULES ON)
 
 # ---- zlib ---------------------------------------------------------------
 # zlib 1.3.1 still declares cmake_minimum_required(VERSION 2.4.4...3.15.0).
@@ -88,6 +120,11 @@ set(WITH_PCAP OFF CACHE BOOL "" FORCE)
 set(WITH_SERVER ON CACHE BOOL "" FORCE)   # tests/mock_sshd.c needs the server API
 set(WITH_SFTP ON CACHE BOOL "" FORCE)
 set(WITH_EXAMPLES OFF CACHE BOOL "" FORCE)
+# libssh always adds its doc/ subdirectory, and its find_package(Doxygen)
+# picks up any doxygen on PATH. The API documentation is not part of this
+# build, and the MinGW doxygen that may be on PATH cannot write its template
+# into a build tree whose path is non-ASCII, which aborts configuration.
+set(CMAKE_DISABLE_FIND_PACKAGE_Doxygen ON)
 set(WITH_SYMBOL_VERSIONING OFF CACHE BOOL "" FORCE)
 set(UNIT_TESTING OFF CACHE BOOL "" FORCE)
 add_subdirectory("${PF_DEPS_BIN}/libssh-mirror-libssh-0.11.3" "${PF_DEPS_BIN}/libssh-b" EXCLUDE_FROM_ALL)
@@ -99,6 +136,8 @@ add_library(pf_deps INTERFACE)
 target_include_directories(pf_deps INTERFACE
     "${PF_DEPS_BIN}/mbedtls-3.6.7/include"
     "${PF_DEPS_BIN}/zlib-1.3.1"
+    # zlib generates zconf.h into its own build directory.
+    "${PF_DEPS_BIN}/zlib-b"
     "${PF_DEPS_BIN}/libssh-mirror-libssh-0.11.3/include")
 target_link_libraries(pf_deps INTERFACE
     ssh

@@ -122,7 +122,7 @@ int pf_ui_tab_width(HDC dc, const wchar_t *label, unsigned count)
 }
 
 void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
-               int selected)
+               int selected, int hovered)
 {
     wchar_t counts[16];
     RECT label_rc;
@@ -140,19 +140,25 @@ void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
     label_rc.left = x;
     label_rc.right = x + pf_ui_text_width(dc, pf_theme_cur.body_semi, label);
     pf_ui_text(dc, pf_theme_cur.body_semi,
-               selected ? pf_theme_cur.text : pf_theme_cur.muted, label,
-               label_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+               selected || hovered ? pf_theme_cur.text : pf_theme_cur.muted,
+               label, label_rc,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     chip.left = label_rc.right + pf_ui_px(7);
     chip.right = chip.left + chip_w;
     chip.top = (rc.top + rc.bottom) / 2 - chip_h / 2;
     chip.bottom = chip.top + chip_h;
     pf_ui_round(dc, chip, pf_theme_cur.radius_chip,
-                selected ? pf_theme_cur.chip_on_bg : pf_theme_cur.chip_bg,
-                selected ? pf_theme_cur.chip_on_line : pf_theme_cur.line);
+                selected ? pf_theme_cur.chip_on_bg
+                         : (hovered ? pf_theme_cur.panel_hover
+                                    : pf_theme_cur.chip_bg),
+                selected ? pf_theme_cur.chip_on_line
+                         : (hovered ? pf_theme_cur.line_hover
+                                    : pf_theme_cur.line));
     pf_ui_text(dc, pf_theme_cur.mono_small,
-               selected ? pf_theme_cur.lime : pf_theme_cur.faint, counts,
-               chip,
+               selected ? pf_theme_cur.lime
+                        : (hovered ? pf_theme_cur.muted : pf_theme_cur.faint),
+               counts, chip,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     if (selected) {
@@ -161,11 +167,17 @@ void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
         line.right -= pf_ui_px(10);
         line.top = rc.bottom - pf_ui_px(2);
         pf_ui_fill(dc, &line, pf_theme_cur.lime);
+    } else if (hovered) {
+        RECT line = rc;
+        line.left += pf_ui_px(10);
+        line.right -= pf_ui_px(10);
+        line.top = rc.bottom - pf_ui_px(2);
+        pf_ui_fill(dc, &line, pf_theme_cur.line_hover);
     }
 }
 
 void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
-                   unsigned count, unsigned selected)
+                   unsigned count, unsigned selected, int hovered)
 {
     RECT inner;
     int gap = pf_ui_px(2);
@@ -193,16 +205,21 @@ void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
         if (i == selected)
             pf_ui_round(dc, cell, pf_ui_px(5), pf_theme_cur.panel_2,
                         pf_theme_cur.lime_dim);
+        else if ((int)i == hovered)
+            pf_ui_round(dc, cell, pf_ui_px(5), pf_theme_cur.panel_hover,
+                        PF_COLOR_NONE);
         text_rc = cell;
         pf_ui_text(dc, pf_theme_cur.connection_option,
-                   i == selected ? pf_theme_cur.lime : pf_theme_cur.muted,
+                   i == selected ? pf_theme_cur.lime
+                                 : ((int)i == hovered ? pf_theme_cur.text
+                                                      : pf_theme_cur.muted),
                    labels[i], text_rc,
                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         x = cell.right + gap;
     }
 }
 
-void pf_ui_switch(HDC dc, RECT rc, int on)
+void pf_ui_switch(HDC dc, RECT rc, int on, int hovered)
 {
     int h = rc.bottom - rc.top;
     int knob = h - pf_ui_px(4);
@@ -210,8 +227,10 @@ void pf_ui_switch(HDC dc, RECT rc, int on)
     RECT dot;
 
     pf_ui_round(dc, track, h / 2,
-                on ? pf_theme_cur.switch_on : pf_theme_cur.panel_3,
-                on ? pf_theme_cur.lime_dim : pf_theme_cur.line_2);
+                on ? pf_theme_cur.switch_on
+                   : (hovered ? pf_theme_cur.panel_hover : pf_theme_cur.panel_3),
+                on ? (hovered ? pf_theme_cur.lime : pf_theme_cur.lime_dim)
+                   : (hovered ? pf_theme_cur.line_hover : pf_theme_cur.line_2));
     dot.top = rc.top + pf_ui_px(2);
     dot.bottom = dot.top + knob;
     if (on)
@@ -316,11 +335,22 @@ void pf_ui_empty(HDC dc, RECT rc, const wchar_t *title,
 
     title_rc.top = middle - title_h - pf_ui_px(2);
     title_rc.bottom = title_rc.top + title_h;
-    pf_ui_text(dc, pf_theme_cur.body, pf_theme_cur.muted, title, title_rc,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     sub_rc.top = title_rc.bottom + pf_ui_px(2);
     sub_rc.bottom = sub_rc.top + sub_h;
-    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint, subtitle, sub_rc,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-               DT_NOPREFIX);
+    /* Degraded layouts can hand over a rect shorter than both lines; keep the
+       text inside it instead of painting over the neighbours. */
+    if (title_rc.top < rc.top)
+        title_rc.top = rc.top;
+    if (title_rc.bottom > rc.bottom)
+        title_rc.bottom = rc.bottom;
+    if (sub_rc.top < title_rc.bottom + pf_ui_px(2))
+        sub_rc.top = title_rc.bottom + pf_ui_px(2);
+    if (sub_rc.bottom > rc.bottom)
+        sub_rc.bottom = rc.bottom;
+    pf_ui_text(dc, pf_theme_cur.body, pf_theme_cur.muted, title, title_rc,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (sub_rc.bottom > sub_rc.top)
+        pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint, subtitle,
+                   sub_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                               DT_END_ELLIPSIS | DT_NOPREFIX);
 }

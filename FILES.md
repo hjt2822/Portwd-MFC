@@ -57,8 +57,6 @@
 | [tests/mock_sftp.inc](tests/mock_sftp.inc) | 嵌入mock服务端的SFTP协议模拟实现 |
 | [tests/mock_sshd.c](tests/mock_sshd.c) | 回环SSH服务端测试夹具，实现认证、转发、exec及SFTP模拟 |
 | [tests/mock_sshd.h](tests/mock_sshd.h) | 回环SSH测试夹具启动停止接口 |
-| [tests/probe_ssh.c](tests/probe_ssh.c) | 手工SSH密钥/会话能力探针，不属于CTest |
-| [tests/sftp_ui_preview.c](tests/sftp_ui_preview.c) | 离线SFTP界面预览与控件状态验收，使用桩实现，不属于CTest |
 | [tests/test_app_terminal.c](tests/test_app_terminal.c) | 应用层终端与SFTP会话编排的回归测试 |
 | [tests/test_config.c](tests/test_config.c) | INI配置解析、DPAPI持久化与旧格式迁移的回归测试 |
 | [tests/test_dpapi.c](tests/test_dpapi.c) | dpapi的回归测试 |
@@ -301,12 +299,7 @@
 | [third_party/zlib/share/man/man3/zlib.3](third_party/zlib/share/man/man3/zlib.3) | 上游zlib手册页 |
 | [third_party/zlib/share/pkgconfig/zlib.pc](third_party/zlib/share/pkgconfig/zlib.pc) | 第三方pkg-config元数据或生成模板 |
 | [tools/build_deps.sh](tools/build_deps.sh) | MinGW依赖下载、解包与静态编译脚本；会联网，非离线测试 |
-| [tools/inspect_config.c](tools/inspect_config.c) | 配置解析诊断工具 |
 | [tools/mock_run.c](tools/mock_run.c) | 供界面手工验收使用的回环SSH模拟服务端 |
-| [tools/real_check.c](tools/real_check.c) | 真实SSH服务器命令行验收工具，使用环境凭据，不属于自动测试 |
-| [tools/ssh_test_gui.c](tools/ssh_test_gui.c) | 真实SSH连接手工验收GUI |
-| [tools/ssh_test_gui.manifest](tools/ssh_test_gui.manifest) | 手工验收GUI的Windows清单 |
-| [tools/ssh_test_gui.rc](tools/ssh_test_gui.rc) | 手工验收GUI的资源脚本 |
 | [ui/WIN32_UI_PLAN.md](ui/WIN32_UI_PLAN.md) | Win32 界面实施计划与验收口径 |
 
 ## 本轮新增维护文档

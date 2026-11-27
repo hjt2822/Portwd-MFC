@@ -33,11 +33,12 @@ typedef enum {
 void pf_ui_button(HDC dc, RECT rc, const wchar_t *label, pf_button_kind kind,
                   pf_part_state state);
 void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
-               int selected);
+               int selected, int hovered);
 int pf_ui_tab_width(HDC dc, const wchar_t *label, unsigned count);
+/* hovered is the hovered cell index, or -1 when no cell is hovered. */
 void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
-                   unsigned count, unsigned selected);
-void pf_ui_switch(HDC dc, RECT rc, int on);
+                   unsigned count, unsigned selected, int hovered);
+void pf_ui_switch(HDC dc, RECT rc, int on, int hovered);
 void pf_ui_badge(HDC dc, RECT rc, const wchar_t *label, pf_badge_kind kind);
 void pf_ui_chip(HDC dc, RECT rc, const wchar_t *label, int selected,
                 int hovered);

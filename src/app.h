@@ -6,6 +6,10 @@
 
 #include <windows.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /*
  * Application shell (P0) and control thread (P3).
  *
@@ -207,5 +211,9 @@ int pf_app_init_test(HWND window, const wchar_t *known_hosts);
 int pf_app_shell_write(const char *input, size_t length);
 int pf_app_shell_resize(unsigned cols, unsigned rows);
 int pf_app_shell_interrupt(void);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
 
 #endif /* PF_APP_H */

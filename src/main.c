@@ -47,9 +47,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
     HWND window;
     MSG message;
     HDC screen;
+    RECT rc;
     int claim;
-    int width;
-    int height;
     UINT dpi;
     int result = 0;
 
@@ -70,8 +69,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
         ReleaseDC(NULL, screen);
     if (dpi == 0)
         dpi = 96;
-    width = MulDiv(1120, (int)dpi, 96);
-    height = MulDiv(740, (int)dpi, 96);
+    pf_ui_default_window_rect(dpi, &rc);
 
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -98,7 +96,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
     window = CreateWindowExW(WS_EX_APPWINDOW, PF_UI_WINDOW_CLASS,
                              PF_UI_WINDOW_TITLE,
                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, width, height,
+                             rc.left, rc.top, rc.right - rc.left,
+                             rc.bottom - rc.top,
                              NULL, NULL, instance, NULL);
     if (window == NULL)
         goto done;
@@ -107,16 +106,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
        under PerMonitorV2; the window DPI is authoritative. */
     dpi = GetDpiForWindow(window);
     if (dpi != 0) {
-        SetWindowPos(window, NULL, 0, 0, MulDiv(1120, (int)dpi, 96),
-                     MulDiv(740, (int)dpi, 96),
-                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RECT target;
+
+        pf_ui_default_window_rect(dpi, &target);
+        SetWindowPos(window, NULL, target.left, target.top,
+                     target.right - target.left, target.bottom - target.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     }
     pf_app_init(window);
     pf_ui_prepare();
     ShowWindow(window, show != 0 ? show : SW_SHOWNORMAL);
     UpdateWindow(window);
 
-    pf_log_write(PF_LOG_INFO, "主窗口已启动，DPI=%u，默认尺寸 1120×740，最小尺寸 1000×660",
+    pf_log_write(PF_LOG_INFO,
+                 "主窗口已启动，DPI=%u，默认尺寸 1120×740（超出工作区时收缩），最小尺寸 1000×660",
                  (unsigned)(dpi != 0 ? dpi : 96));
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {

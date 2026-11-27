@@ -143,6 +143,9 @@ static int g_log_filter;
 static int g_log_autoscroll = 1;
 static int g_log_offset;
 static unsigned g_log_matches[PF_UI_LOG_LINES];
+/* Filtered index of g_log, rebuilt only when the log or filter changed. */
+static unsigned g_log_match_count;
+static int g_log_matches_dirty = 1;
 
 /* VT terminal state is owned and mutated only by the GUI thread. */
 static int g_terminal_focus;
@@ -208,8 +211,27 @@ static pf_hit_id g_settings_hover = HIT_NONE;
 static pf_hit_id g_settings_pressed = HIT_NONE;
 static int g_caret_on = 1;
 static unsigned g_tick;
-static pf_hit g_hits[256];
-static int g_hit_count;
+
+/* The shell is painted by four child windows that only draw: rail, page,
+   console and status. Each one repaints on its own instead of the whole
+   client area. They answer HTTRANSPARENT, so all input still arrives at
+   g_window with unmodified client coordinates. */
+enum {
+    PF_PANE_RAIL = 0,
+    PF_PANE_PAGE,
+    PF_PANE_CONSOLE,
+    PF_PANE_STATUS,
+    PF_PANE_COUNT
+};
+
+#define PF_PANE_CLASS L"PortFwdUiPane"
+#define PF_HITS_PER_PANE 256
+
+static HWND g_panes[PF_PANE_COUNT];
+static RECT g_pane_rects[PF_PANE_COUNT];
+static pf_hit g_hits[PF_PANE_COUNT][PF_HITS_PER_PANE];
+static int g_hit_count[PF_PANE_COUNT];
+static int g_hit_pane;
 
 /* P4 rule page state. g_rule_seq_seen is the snapshot sequence observed when
    the last rule command was submitted; a newer sequence clears "applying". */
@@ -220,6 +242,7 @@ static int g_rule_edit_index = -1;
 static int g_rule_scroll;
 static int g_rule_visible;
 static int g_hover_index = -1;
+static int g_row_hover = -1; /* full rule index under the cursor, -1 none */
 static int g_click_index = -1;
 static int g_rule_pending;
 static unsigned g_rule_seq_seen;
@@ -285,6 +308,8 @@ static LRESULT CALLBACK toast_window_proc(HWND window, UINT message,
 static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
                                          WPARAM wparam, LPARAM lparam);
 static int ensure_popup_class(const wchar_t *name, WNDPROC proc, int *flag);
+static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM wparam,
+                                  LPARAM lparam);
 static int ui_log_copy(void);
 static void free_log(void);
 static void free_term(void);
@@ -309,6 +334,206 @@ static int clamp_int(int value, int low, int high)
     return value;
 }
 
+/* Work area of the window's monitor, or of the primary monitor when no window
+   exists yet. */
+static void work_area_for(HWND window, RECT *work)
+{
+    MONITORINFO info;
+    HMONITOR monitor;
+
+    info.cbSize = sizeof(info);
+    monitor = window != NULL
+                  ? MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY)
+                  : MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (monitor != NULL && GetMonitorInfoW(monitor, &info)) {
+        *work = info.rcWork;
+        return;
+    }
+    rect_set(work, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+             GetSystemMetrics(SM_CYSCREEN));
+}
+
+void pf_ui_default_window_rect(UINT dpi, RECT *rc)
+{
+    RECT work;
+    int width;
+    int height;
+
+    work_area_for(NULL, &work);
+    if (dpi == 0)
+        dpi = 96;
+    width = MulDiv(1120, (int)dpi, 96);
+    height = MulDiv(740, (int)dpi, 96);
+    /* Small screens must still show the whole window; centring in the work
+       area keeps the caption and status bar reachable. */
+    if (width > work.right - work.left)
+        width = work.right - work.left;
+    if (height > work.bottom - work.top)
+        height = work.bottom - work.top;
+    rc->left = work.left + (work.right - work.left - width) / 2;
+    rc->top = work.top + (work.bottom - work.top - height) / 2;
+    rc->right = rc->left + width;
+    rc->bottom = rc->top + height;
+}
+
+void pf_ui_min_track_size(HWND window, POINT *size)
+{
+    RECT work;
+    int width = pf_ui_px(1000);
+    int height = pf_ui_px(660);
+
+    work_area_for(window, &work);
+    if (width > work.right - work.left)
+        width = work.right - work.left;
+    if (height > work.bottom - work.top)
+        height = work.bottom - work.top;
+    size->x = width;
+    size->y = height;
+}
+
+/* The window that is shown and hidden: the main window in the Win32 build,
+   the hosting frame when the shell runs inside the MFC frame. */
+static HWND shell_window(void)
+{
+    HWND root = GetAncestor(g_window, GA_ROOT);
+
+    return root != NULL ? root : g_window;
+}
+
+/* Creates the four paint-only panes. They are made before any real child
+   control (the SFTP panel), so those controls stay above them in z-order. */
+static int create_panes(HWND parent)
+{
+    static const wchar_t *const titles[PF_PANE_COUNT] = {
+        L"rail", L"page", L"console", L"status"};
+    WNDCLASSEXW wc;
+    HINSTANCE instance = GetModuleHandleW(NULL);
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = pane_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;
+    wc.lpszClassName = PF_PANE_CLASS;
+    if (RegisterClassExW(&wc) == 0 &&
+        GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+        return -1;
+
+    for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
+        g_panes[pane] = CreateWindowExW(
+            0, PF_PANE_CLASS, titles[pane],
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0,
+            0, parent, NULL, instance, NULL);
+        if (g_panes[pane] == NULL)
+            return -1;
+        SetWindowLongPtrW(g_panes[pane], GWLP_USERDATA, (LONG_PTR)pane);
+        g_hit_count[pane] = 0;
+    }
+    return 0;
+}
+
+static void move_pane(int pane, const RECT *rc, int visible)
+{
+    int width = rc->right - rc->left;
+    int height = rc->bottom - rc->top;
+
+    if (g_panes[pane] == NULL)
+        return;
+    g_pane_rects[pane] = *rc;
+    if (!visible)
+        g_hit_count[pane] = 0;
+    SetWindowPos(g_panes[pane], NULL, rc->left, rc->top,
+                 width > 0 ? width : 0, height > 0 ? height : 0,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(g_panes[pane], visible ? SW_SHOWNA : SW_HIDE);
+}
+
+/* Rectangle of the SFTP panel in main-window coordinates. The numbers must
+   match what pf_ui_sftp_layout applies to the area it receives. */
+static void sftp_panel_rect(RECT *rc)
+{
+    *rc = g_layout.stage;
+    rc->top = g_layout.page_tabs.bottom + pf_ui_px(12);
+    rc->left += pf_ui_px(16);
+    rc->right -= pf_ui_px(16);
+    rc->bottom -= pf_ui_px(16);
+}
+
+/* The console pane exists only while a rule page is shown; the page pane then
+   takes the space down to the status bar. */
+static void layout_panes(void)
+{
+    RECT page;
+    RECT console;
+    int with_console = g_rule_tab < 2;
+
+    move_pane(PF_PANE_RAIL, &g_layout.rail, 1);
+    rect_set(&page, g_layout.stage.left, g_layout.stage.top,
+             g_layout.stage.right,
+             with_console ? g_layout.console.top : g_layout.status.top);
+    move_pane(PF_PANE_PAGE, &page, 1);
+    /* Full stage width: the console pane also paints the stage-coloured
+       margin around the log card. */
+    rect_set(&console, g_layout.stage.left, g_layout.console.top,
+             g_layout.stage.right, g_layout.status.top);
+    move_pane(PF_PANE_CONSOLE, &console, with_console);
+    move_pane(PF_PANE_STATUS, &g_layout.status, 1);
+
+    /* Cut the SFTP panel area out of the page pane. The panel is a real child
+       control of the shell window, so the pane must not paint over it
+       regardless of the z-order. */
+    if (g_panes[PF_PANE_PAGE] != NULL) {
+        HRGN region = NULL;
+
+        if (g_rule_tab == 3) {
+            RECT hole;
+
+            sftp_panel_rect(&hole);
+            OffsetRect(&hole, -page.left, -page.top);
+            region = CreateRectRgn(0, 0, page.right - page.left,
+                                   page.bottom - page.top);
+            if (region != NULL) {
+                HRGN cut = CreateRectRgn(hole.left, hole.top, hole.right,
+                                         hole.bottom);
+
+                if (cut == NULL) {
+                    DeleteObject(region);
+                    region = NULL;
+                } else {
+                    CombineRgn(region, region, cut, RGN_DIFF);
+                    DeleteObject(cut);
+                }
+            }
+        }
+        SetWindowRgn(g_panes[PF_PANE_PAGE], region, TRUE);
+    }
+}
+
+/* Invalidates every pane that overlaps `rc` (main-window coordinates);
+   NULL means all of them. */
+static void ui_invalidate(const RECT *rc)
+{
+    for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
+        RECT hit;
+        RECT local;
+
+        if (g_panes[pane] == NULL)
+            continue;
+        if (rc == NULL) {
+            InvalidateRect(g_panes[pane], NULL, FALSE);
+            continue;
+        }
+        if (!IntersectRect(&hit, rc, &g_pane_rects[pane]))
+            continue;
+        local.left = hit.left - g_pane_rects[pane].left;
+        local.top = hit.top - g_pane_rects[pane].top;
+        local.right = hit.right - g_pane_rects[pane].left;
+        local.bottom = hit.bottom - g_pane_rects[pane].top;
+        InvalidateRect(g_panes[pane], &local, FALSE);
+    }
+}
+
 static void layout_window(void)
 {
     int rail_w = pf_ui_px(340);
@@ -324,6 +549,9 @@ static void layout_window(void)
     int stage_bottom;
     int content_top;
     int content_bottom;
+    int rules_min = pf_ui_px(128);
+    int console_min = pf_ui_px(96);
+    int console_floor = pf_ui_px(42);
     int actions_w = pf_ui_px(96);
     int gap_x = pf_ui_px(14);
     int stats_w;
@@ -353,6 +581,12 @@ static void layout_window(void)
     rect_set(&g_layout.rail_settings, rail_pad,
              g_layout.rail_foot.top - pf_ui_px(8) - pf_ui_px(32),
              rail_w - rail_pad, g_layout.rail_foot.top - pf_ui_px(8));
+    /* Short windows (high DPI on a small screen): drop the session card when
+       it no longer fits above the settings button. */
+    if (g_layout.rail_card2.bottom + pf_ui_px(12) >
+        g_layout.rail_settings.top)
+        rect_set(&g_layout.rail_card2, rail_pad, g_layout.rail_card1.bottom,
+                 rail_w - rail_pad, g_layout.rail_card1.bottom);
 
     stage_left = g_layout.stage.left + stage_pad;
     stage_right = g_layout.stage.right - stage_pad;
@@ -361,7 +595,7 @@ static void layout_window(void)
              stage_top + pf_ui_px(34));
     stage_top = g_layout.page_tabs.bottom + pf_ui_px(8);
     stage_bottom = g_layout.stage.bottom - stage_pad;
-    console_h = clamp_int(g_layout.client.bottom * 27 / 100, pf_ui_px(180),
+    console_h = clamp_int(g_layout.client.bottom * 27 / 100, pf_ui_px(140),
                           pf_ui_px(240));
 
     hero_inner = stage_right - stage_left - pf_ui_px(28);
@@ -371,12 +605,31 @@ static void layout_window(void)
     hero_h = pf_ui_px(hero_stacked ? 162 : 94);
     g_layout.hero_stacked = hero_stacked;
 
+    /* Short windows: the console gives up its height first, down to its
+       header, so the rules card keeps its header, table header and footer
+       instead of the two cards overlapping. */
+    if (stage_bottom - stage_top <
+        hero_h + gap * 2 + rules_min + console_min) {
+        console_h = stage_bottom - stage_top - hero_h - gap * 2 - rules_min;
+        if (console_h < console_floor)
+            console_h = console_floor;
+    }
+
     rect_set(&g_layout.hero, stage_left, stage_top, stage_right,
              stage_top + hero_h);
     rect_set(&g_layout.console, stage_left, stage_bottom - console_h,
              stage_right, stage_bottom);
-    rect_set(&g_layout.rules, stage_left, g_layout.hero.bottom + gap,
-             stage_right, g_layout.console.top - gap);
+    {
+        int rules_top = g_layout.hero.bottom + gap;
+        int rules_bottom = g_layout.console.top - gap;
+
+        if (rules_bottom - rules_top < rules_min)
+            rules_top = rules_bottom - rules_min;
+        if (rules_top < g_layout.hero.bottom + pf_ui_px(4))
+            rules_top = g_layout.hero.bottom + pf_ui_px(4);
+        rect_set(&g_layout.rules, stage_left, rules_top, stage_right,
+                 rules_bottom);
+    }
 
     content_top = g_layout.hero.top + pf_ui_px(14);
     content_bottom = g_layout.hero.bottom - pf_ui_px(14);
@@ -439,6 +692,8 @@ static void layout_window(void)
     rect_set(&g_layout.console_body, g_layout.console.left,
              g_layout.console_head.bottom, g_layout.console.right,
              g_layout.console.bottom);
+
+    layout_panes();
 }
 
 static void draw_card_header(HDC dc, RECT card, const wchar_t *title,
@@ -479,37 +734,41 @@ static void draw_field_label(HDC dc, int x, int y, int right,
 
 static void hit_reset(void)
 {
-    g_hit_count = 0;
+    g_hit_count[g_hit_pane] = 0;
 }
 
 static void hit_add(pf_hit_id id, RECT rc)
 {
-    if (g_hit_count >= (int)(sizeof(g_hits) / sizeof(g_hits[0])))
+    if (g_hit_count[g_hit_pane] >= PF_HITS_PER_PANE)
         return;
-    g_hits[g_hit_count].rc = rc;
-    g_hits[g_hit_count].id = id;
-    g_hits[g_hit_count].index = -1;
-    g_hit_count++;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].rc = rc;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].id = id;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].index = -1;
+    g_hit_count[g_hit_pane]++;
 }
 
 static void hit_add_row(pf_hit_id id, RECT rc, int index)
 {
-    if (g_hit_count >= (int)(sizeof(g_hits) / sizeof(g_hits[0])))
+    if (g_hit_count[g_hit_pane] >= PF_HITS_PER_PANE)
         return;
-    g_hits[g_hit_count].rc = rc;
-    g_hits[g_hit_count].id = id;
-    g_hits[g_hit_count].index = index;
-    g_hit_count++;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].rc = rc;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].id = id;
+    g_hits[g_hit_pane][g_hit_count[g_hit_pane]].index = index;
+    g_hit_count[g_hit_pane]++;
 }
 
 static pf_hit_id hit_find_ex(int x, int y, int *index)
 {
-    for (int i = g_hit_count - 1; i >= 0; i--) {
-        if (x >= g_hits[i].rc.left && x < g_hits[i].rc.right &&
-            y >= g_hits[i].rc.top && y < g_hits[i].rc.bottom) {
-            if (index != NULL)
-                *index = g_hits[i].index;
-            return g_hits[i].id;
+    for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
+        for (int i = g_hit_count[pane] - 1; i >= 0; i--) {
+            if (x >= g_hits[pane][i].rc.left &&
+                x < g_hits[pane][i].rc.right &&
+                y >= g_hits[pane][i].rc.top &&
+                y < g_hits[pane][i].rc.bottom) {
+                if (index != NULL)
+                    *index = g_hits[pane][i].index;
+                return g_hits[pane][i].id;
+            }
         }
     }
     if (index != NULL)
@@ -1844,7 +2103,7 @@ static void settings_draw(HDC dc)
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         rect_set(&sw, row.right - pf_ui_px(34), row.top + pf_ui_px(10),
                  row.right, row.top + pf_ui_px(28));
-        pf_ui_switch(dc, sw, values[i]);
+        pf_ui_switch(dc, sw, values[i], g_settings_hover == ids[i]);
     }
 
     theme_hot = g_settings_hover == HIT_SET_THEME0 ||
@@ -3917,6 +4176,7 @@ static void ui_click_release(pf_hit_id id)
             g_log_filter = g_click_index;
             g_log_offset = 0;
             g_log_autoscroll = 1;
+            g_log_matches_dirty = 1;
             pf_log_write(PF_LOG_INFO, "日志过滤：%s",
                          names[g_click_index]);
         }
@@ -3989,6 +4249,29 @@ static int hit_in_console(pf_hit_id id)
 {
     return id == HIT_LOG_FILTER || id == HIT_LOG_AUTOSCROLL ||
            id == HIT_LOG_CLEAR || id == HIT_LOG_COPY;
+}
+
+/* Invalidates the region that owns the hover state of `id`. The page tab
+   strip is not part of g_layout.rules, so page tabs and rule tabs need
+   different regions even though both are tabs. */
+static void hover_invalidate(pf_hit_id id)
+{
+    if (id == HIT_NONE)
+        return;
+    if (id == HIT_PAGE_FORWARD || id == HIT_RULE_TAB_TERM ||
+        id == HIT_PAGE_SFTP || id == HIT_PAGE_SOCKS_SERVER)
+        InvalidateRect(g_window, &g_layout.page_tabs, FALSE);
+    else if (id == HIT_SETTINGS)
+        InvalidateRect(g_window, &g_layout.rail_settings, FALSE);
+    else if (id == HIT_HERO_START || id == HIT_HERO_STOP)
+        InvalidateRect(g_window, &g_layout.hero, FALSE);
+    else if (hit_in_rules(id))
+        InvalidateRect(g_window, &g_layout.rules, FALSE);
+    else if (hit_in_console(id))
+        InvalidateRect(g_window, &g_layout.console, FALSE);
+    else if (hit_is_field(id) || id == HIT_AUTH_KEY || id == HIT_AUTH_PASS ||
+             id == HIT_BROWSE || id == HIT_EYE || id == HIT_CONNECT)
+        InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
 static void ui_terminal_scroll_to(int offset)
@@ -4222,6 +4505,7 @@ static void ui_poll(void)
                 pf_log_write(PF_LOG_WARN, "%s", utf8);
         }
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
+        InvalidateRect(g_window, &g_layout.status, FALSE);
     }
 
     if (g_rule_pending) {
@@ -4357,7 +4641,9 @@ static void draw_rail(HDC dc)
                      g_snap.password_lost ? pf_theme_cur.amber
                                           : pf_theme_cur.faint);
     rect_set(&seg, x, y + pf_ui_px(18), right, y + pf_ui_px(52));
-    pf_ui_segment(dc, seg, auth_labels, 2, g_auth == PF_AUTH_PASSWORD ? 1 : 0);
+    pf_ui_segment(dc, seg, auth_labels, 2, g_auth == PF_AUTH_PASSWORD ? 1 : 0,
+                  g_hover == HIT_AUTH_KEY ? 0
+                                          : (g_hover == HIT_AUTH_PASS ? 1 : -1));
     {
         RECT cell = seg;
         int mid = (seg.left + seg.right) / 2;
@@ -4418,75 +4704,79 @@ static void draw_rail(HDC dc)
                      enabled ? control_part(HIT_CONNECT) : PF_PART_DISABLED);
     }
 
-    card = g_layout.rail_card2;
-    pf_ui_panel(dc, card);
-    draw_card_header(dc, card, L"会话详情", L"只读", PF_BADGE_GHOST, 50);
+    if (g_layout.rail_card2.bottom > g_layout.rail_card2.top) {
+        card = g_layout.rail_card2;
+        pf_ui_panel(dc, card);
+        draw_card_header(dc, card, L"会话详情", L"只读", PF_BADGE_GHOST, 50);
 
-    rect_set(&rc, card.left + pf_ui_px(12), card.top + pf_ui_px(44),
-             card.right - pf_ui_px(12), card.top + pf_ui_px(70));
-    pf_ui_round(dc, rc, pf_ui_px(5), pf_theme_cur.bg_input, pf_theme_cur.line);
-    {
-        RECT dot;
-        RECT text = rc;
-        wchar_t trust[160];
+        rect_set(&rc, card.left + pf_ui_px(12), card.top + pf_ui_px(44),
+                 card.right - pf_ui_px(12), card.top + pf_ui_px(70));
+        pf_ui_round(dc, rc, pf_ui_px(5), pf_theme_cur.bg_input,
+                    pf_theme_cur.line);
+        {
+            RECT dot;
+            RECT text = rc;
+            wchar_t trust[160];
 
-        if (g_snap.state == PF_APP_ONLINE && g_snap.hostkey_fp[0] != '\0')
-            _snwprintf(trust, 160, L"%hs", g_snap.hostkey_fp);
-        else
-            _snwprintf(trust, 160, L"等待建立会话后校验主机密钥");
-        trust[159] = L'\0';
-        rect_set(&dot, rc.left + pf_ui_px(8),
-                 (rc.top + rc.bottom) / 2 - pf_ui_px(2), 0, 0);
-        dot.right = dot.left + pf_ui_px(5);
-        dot.bottom = dot.top + pf_ui_px(5);
-        pf_ui_fill(dc, &dot, g_snap.state == PF_APP_ONLINE
-                                 ? pf_theme_cur.green
-                                 : pf_theme_cur.faint);
-        text.left += pf_ui_px(18);
-        text.right -= pf_ui_px(6);
-        pf_ui_text(dc, pf_theme_cur.mono_small,
-                   g_snap.state == PF_APP_ONLINE ? pf_theme_cur.muted
-                                                 : pf_theme_cur.faint,
-                   trust, text,
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                   DT_NOPREFIX);
-    }
+            if (g_snap.state == PF_APP_ONLINE && g_snap.hostkey_fp[0] != '\0')
+                _snwprintf(trust, 160, L"%hs", g_snap.hostkey_fp);
+            else
+                _snwprintf(trust, 160, L"等待建立会话后校验主机密钥");
+            trust[159] = L'\0';
+            rect_set(&dot, rc.left + pf_ui_px(8),
+                     (rc.top + rc.bottom) / 2 - pf_ui_px(2), 0, 0);
+            dot.right = dot.left + pf_ui_px(5);
+            dot.bottom = dot.top + pf_ui_px(5);
+            pf_ui_fill(dc, &dot, g_snap.state == PF_APP_ONLINE
+                                     ? pf_theme_cur.green
+                                     : pf_theme_cur.faint);
+            text.left += pf_ui_px(18);
+            text.right -= pf_ui_px(6);
+            pf_ui_text(dc, pf_theme_cur.mono_small,
+                       g_snap.state == PF_APP_ONLINE ? pf_theme_cur.muted
+                                                     : pf_theme_cur.faint,
+                       trust, text,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                           DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
 
-    y = card.top + pf_ui_px(76);
-    {
-        static const wchar_t *const names[4] = {
-            L"认证方式", L"加密算法", L"密钥交换", L"Keepalive"
-        };
-        wchar_t values[4][64];
+        y = card.top + pf_ui_px(76);
+        {
+            static const wchar_t *const names[4] = {
+                L"认证方式", L"加密算法", L"密钥交换", L"Keepalive"
+            };
+            wchar_t values[4][64];
 
-        if (g_snap.auth[0] != '\0')
-            _snwprintf(values[0], 64, L"%hs", g_snap.auth);
-        else
-            _snwprintf(values[0], 64, L"%ls",
-                       g_auth == PF_AUTH_PASSWORD ? L"密码" : L"私钥");
-        if (g_snap.state == PF_APP_ONLINE && g_snap.cipher[0] != '\0')
-            _snwprintf(values[1], 64, L"%hs", g_snap.cipher);
-        else
-            _snwprintf(values[1], 64, L"—");
-        if (g_snap.state == PF_APP_ONLINE && g_snap.kex[0] != '\0')
-            _snwprintf(values[2], 64, L"%hs", g_snap.kex);
-        else
-            _snwprintf(values[2], 64, L"—");
-        _snwprintf(values[3], 64, L"15 s");
+            if (g_snap.auth[0] != '\0')
+                _snwprintf(values[0], 64, L"%hs", g_snap.auth);
+            else
+                _snwprintf(values[0], 64, L"%ls",
+                           g_auth == PF_AUTH_PASSWORD ? L"密码" : L"私钥");
+            if (g_snap.state == PF_APP_ONLINE && g_snap.cipher[0] != '\0')
+                _snwprintf(values[1], 64, L"%hs", g_snap.cipher);
+            else
+                _snwprintf(values[1], 64, L"—");
+            if (g_snap.state == PF_APP_ONLINE && g_snap.kex[0] != '\0')
+                _snwprintf(values[2], 64, L"%hs", g_snap.kex);
+            else
+                _snwprintf(values[2], 64, L"—");
+            _snwprintf(values[3], 64, L"15 s");
 
-        for (unsigned i = 0; i < 4; i++) {
-            rect_set(&rc, card.left + pf_ui_px(13), y + (int)i * pf_ui_px(22),
-                     card.right - pf_ui_px(13),
-                     y + (int)(i + 1) * pf_ui_px(22));
-            if (i > 0)
-                pf_ui_line(dc, rc.left, rc.top, rc.right, rc.top,
-                           pf_theme_cur.line);
-            pf_ui_text(dc, pf_theme_cur.mono, pf_theme_cur.muted, names[i], rc,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
-                   values[i], rc,
-                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                       DT_NOPREFIX);
+            for (unsigned i = 0; i < 4; i++) {
+                rect_set(&rc, card.left + pf_ui_px(13),
+                         y + (int)i * pf_ui_px(22), card.right - pf_ui_px(13),
+                         y + (int)(i + 1) * pf_ui_px(22));
+                if (i > 0)
+                    pf_ui_line(dc, rc.left, rc.top, rc.right, rc.top,
+                               pf_theme_cur.line);
+                pf_ui_text(dc, pf_theme_cur.mono, pf_theme_cur.muted, names[i],
+                           rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                                   DT_NOPREFIX);
+                pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
+                           values[i], rc,
+                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE |
+                               DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
         }
     }
 
@@ -5088,6 +5378,8 @@ static void draw_rules(HDC dc)
     RECT row;
     RECT toggle;
     RECT del;
+    RECT empty_rc;
+    int compact_empty;
     rule_view view;
     int x[8];
     int forward_count;
@@ -5115,16 +5407,19 @@ static void draw_rules(HDC dc)
         tab.right = tab.left + pf_ui_tab_width(dc, L"远程→本地", forward_count);
         hit_add(HIT_RULE_TAB_FORWARD, tab);
         pf_ui_tab(dc, tab, L"远程→本地", forward_count,
-                  g_rule_tab == 0 && !g_forward_dir);
+                  g_rule_tab == 0 && !g_forward_dir,
+                  g_hover == HIT_RULE_TAB_FORWARD);
         tab.left = tab.right;
         tab.right = tab.left + pf_ui_tab_width(dc, L"本地→远程", local_count);
         hit_add(HIT_RULE_TAB_LOCAL, tab);
         pf_ui_tab(dc, tab, L"本地→远程", local_count,
-                  g_rule_tab == 0 && g_forward_dir);
+                  g_rule_tab == 0 && g_forward_dir,
+                  g_hover == HIT_RULE_TAB_LOCAL);
         tab.left = tab.right;
         tab.right = tab.left + pf_ui_tab_width(dc, L"SOCKS5", socks_count);
         hit_add(HIT_RULE_TAB_SOCKS, tab);
-        pf_ui_tab(dc, tab, L"SOCKS5", socks_count, g_rule_tab == 1);
+        pf_ui_tab(dc, tab, L"SOCKS5", socks_count, g_rule_tab == 1,
+                  g_hover == HIT_RULE_TAB_SOCKS);
     } else {
         tab.right = g_layout.rules_add.left - pf_ui_px(8);
         pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text,
@@ -5243,31 +5538,38 @@ static void draw_rules(HDC dc)
                              DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
-    rule_columns(view.content, g_rule_tab == 1, x);
-    columns = g_rule_tab == 1 ? 6 : 7;
-    for (int i = 0; i < columns; i++) {
-        int numeric = g_rule_tab == 1 ? (i == 3 || i == 4) : (i == 4 || i == 5);
-        const wchar_t *const *headers =
-            g_rule_tab == 1
-                ? headers_socks
-                : (forward_local_page() ? headers_local : headers_forward);
+    /* A degraded card can be shorter than the column header plus the empty
+       state; give the whole body to the empty state instead. */
+    compact_empty = count == 0 &&
+                    view.rows.bottom - view.rows.top < pf_ui_px(48);
+    empty_rc = compact_empty ? view.content : view.rows;
+    if (!compact_empty) {
+        rule_columns(view.content, g_rule_tab == 1, x);
+        columns = g_rule_tab == 1 ? 6 : 7;
+        for (int i = 0; i < columns; i++) {
+            int numeric = g_rule_tab == 1 ? (i == 3 || i == 4) : (i == 4 || i == 5);
+            const wchar_t *const *headers =
+                g_rule_tab == 1
+                    ? headers_socks
+                    : (forward_local_page() ? headers_local : headers_forward);
 
-        cell = view.head;
-        cell.left = x[i];
-        cell.right = x[i + 1];
-        cell.left += pf_ui_px(4);
-        cell.right -= pf_ui_px(4);
-        pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.table_head,
-                   headers[i], cell,
-                   (numeric ? DT_RIGHT : DT_LEFT) | DT_VCENTER |
-                       DT_SINGLELINE | DT_NOPREFIX);
+            cell = view.head;
+            cell.left = x[i];
+            cell.right = x[i + 1];
+            cell.left += pf_ui_px(4);
+            cell.right -= pf_ui_px(4);
+            pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.table_head,
+                       headers[i], cell,
+                       (numeric ? DT_RIGHT : DT_LEFT) | DT_VCENTER |
+                           DT_SINGLELINE | DT_NOPREFIX);
+        }
+        pf_ui_line(dc, view.head.left, view.head.bottom, view.head.right,
+                   view.head.bottom, pf_theme_cur.line);
     }
-    pf_ui_line(dc, view.head.left, view.head.bottom, view.head.right,
-               view.head.bottom, pf_theme_cur.line);
 
     if (count == 0) {
         if (g_rule_tab == 0)
-            pf_ui_empty(dc, view.rows,
+            pf_ui_empty(dc, empty_rc,
                         forward_local_page()
                             ? L"该分类下还没有本地转发规则"
                             : L"该分类下还没有转发规则",
@@ -5275,7 +5577,7 @@ static void draw_rules(HDC dc)
                             ? L"本机端口经 SSH 转发到远程目标"
                             : L"新建规则后，会话建立时自动启动");
         else
-            pf_ui_empty(dc, view.rows, L"该分类下还没有 SOCKS5 规则",
+            pf_ui_empty(dc, empty_rc, L"该分类下还没有 SOCKS5 规则",
                         L"仅支持一条，创建后本机应用可直接使用代理");
     } else {
         for (int slot = 0; slot < view.visible; slot++) {
@@ -5295,12 +5597,15 @@ static void draw_rules(HDC dc)
             row = view.rows;
             row.top = view.rows.top + slot * view.row_h;
             row.bottom = row.top + view.row_h;
+            if (full == g_row_hover)
+                pf_ui_fill(dc, &row, pf_theme_cur.panel_hover);
             if (online && item->enabled && item->bound_port != 0) {
                 RECT accent;
 
-                rect_set(&accent, row.left, row.top + pf_ui_px(5), row.left + 2,
-                         row.bottom - pf_ui_px(5));
-                pf_ui_round(dc, accent, 1, pf_theme_cur.lime, PF_COLOR_NONE);
+                rect_set(&accent, row.left, row.top + pf_ui_px(5),
+                         row.left + pf_ui_px(2), row.bottom - pf_ui_px(5));
+                pf_ui_round(dc, accent, pf_ui_px(1), pf_theme_cur.lime,
+                            PF_COLOR_NONE);
             }
             pf_ui_line(dc, row.left, row.bottom, row.right, row.bottom,
                        pf_theme_cur.line);
@@ -5478,6 +5783,24 @@ static int log_line_matches(unsigned idx)
     return log_category(g_log_level[idx], g_log[idx]) == g_log_filter;
 }
 
+/* The console repaints for every incoming line, so the ring is filtered once
+   per change instead of once per paint. */
+static void log_matches_update(void)
+{
+    unsigned total = 0;
+
+    if (!g_log_matches_dirty)
+        return;
+    for (unsigned i = 0; i < g_log_count; i++) {
+        unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
+
+        if (log_line_matches(idx))
+            g_log_matches[total++] = idx;
+    }
+    g_log_match_count = total;
+    g_log_matches_dirty = 0;
+}
+
 static void draw_console(HDC dc)
 {
     RECT rc;
@@ -5540,7 +5863,8 @@ static void draw_console(HDC dc)
     rect_set(&toggle, copy.left - pf_ui_px(14) - pf_ui_px(34),
              cy - pf_ui_px(9), copy.left - pf_ui_px(14), cy + pf_ui_px(9));
     hit_add(HIT_LOG_AUTOSCROLL, toggle);
-    pf_ui_switch(dc, toggle, g_log_autoscroll);
+    pf_ui_switch(dc, toggle, g_log_autoscroll,
+                 g_hover == HIT_LOG_AUTOSCROLL);
     rect_set(&rc, toggle.left - pf_ui_px(6) - pf_ui_px(60), cy - pf_ui_px(9),
              toggle.left - pf_ui_px(6), cy + pf_ui_px(9));
     pf_ui_text(dc, pf_theme_cur.body_sm,
@@ -5556,16 +5880,12 @@ static void draw_console(HDC dc)
     {
         int line_h = pf_ui_px(18);
         int visible = (body.bottom - body.top) / line_h;
-        unsigned total = 0;
+        unsigned total;
         unsigned end;
         unsigned start;
 
-        for (unsigned i = 0; i < g_log_count; i++) {
-            unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
-
-            if (log_line_matches(idx))
-                g_log_matches[total++] = idx;
-        }
+        log_matches_update();
+        total = g_log_match_count;
         if (total == 0) {
             pf_ui_empty(dc, g_layout.console_body,
                         g_log_count == 0 ? L"暂无日志" : L"该过滤下暂无日志",
@@ -5610,6 +5930,36 @@ static void draw_status(HDC dc)
     RECT clock_rc;
     wchar_t clock[16];
     SYSTEMTIME now;
+    COLORREF state_color;
+    const wchar_t *state_text;
+    int x;
+
+    switch (g_snap.state) {
+    case PF_APP_ONLINE:
+        state_color = pf_theme_cur.green;
+        state_text = L"隧道在线";
+        break;
+    case PF_APP_CONNECTING:
+        state_color = pf_theme_cur.amber;
+        state_text = L"正在连接";
+        break;
+    case PF_APP_RETRYING:
+        state_color = pf_theme_cur.amber;
+        state_text = L"正在重连";
+        break;
+    case PF_APP_STOPPING:
+        state_color = pf_theme_cur.muted;
+        state_text = L"正在停止";
+        break;
+    case PF_APP_FATAL:
+        state_color = pf_theme_cur.red;
+        state_text = L"连接异常";
+        break;
+    default:
+        state_color = pf_theme_cur.dot_off;
+        state_text = L"隧道离线";
+        break;
+    }
 
     pf_ui_fill(dc, &g_layout.status, pf_theme_cur.bg_soft);
     pf_ui_line(dc, g_layout.status.left, g_layout.status.top,
@@ -5620,9 +5970,22 @@ static void draw_status(HDC dc)
              0, 0);
     dot.right = dot.left + pf_ui_px(5);
     dot.bottom = dot.top + pf_ui_px(5);
-    pf_ui_fill(dc, &dot, pf_theme_cur.faint);
+    pf_ui_fill(dc, &dot, state_color);
 
-    rect_set(&rc, g_layout.status.left + pf_ui_px(24), g_layout.status.top,
+    x = g_layout.status.left + pf_ui_px(24);
+    rect_set(&rc, x, g_layout.status.top, x + pf_ui_px(64),
+             g_layout.status.bottom);
+    pf_ui_text(dc, pf_theme_cur.body_sm, state_color, state_text, rc,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    x = rc.right + pf_ui_px(8);
+    rect_set(&rc, x, g_layout.status.top, x + pf_ui_px(12),
+             g_layout.status.bottom);
+    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.line, L"|", rc,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    x = rc.right + pf_ui_px(9);
+    rect_set(&rc, x, g_layout.status.top,
              g_layout.status.right - pf_ui_px(300), g_layout.status.bottom);
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.muted,
                L"libssh 0.11.3 · mbedTLS · IOCP 数据面", rc,
@@ -5764,7 +6127,7 @@ static void draw_socks_page(HDC dc)
     rect_set(&sw, head.right - pf_ui_px(40), head.top + pf_ui_px(9),
              head.right, head.bottom - pf_ui_px(9));
     hit_add(HIT_SOCKS_ENABLE, sw);
-    pf_ui_switch(dc, sw, g_socks_enabled);
+    pf_ui_switch(dc, sw, g_socks_enabled, g_hover == HIT_SOCKS_ENABLE);
     rect_set(&rc, sw.left - pf_ui_px(70), sw.top, sw.left - pf_ui_px(8),
              sw.bottom);
     socks_label(dc, rc, L"启用", pf_theme_cur.muted);
@@ -5836,14 +6199,17 @@ static void draw_socks_page(HDC dc)
         half.left = (seg.left + seg.right) / 2;
         hit_add(HIT_SOCKS_EXIT_DIRECT, half);
     }
-    pf_ui_segment(dc, seg, exit_labels, 2, g_socks_exit ? 1 : 0);
+    pf_ui_segment(dc, seg, exit_labels, 2, g_socks_exit ? 1 : 0,
+                  g_hover == HIT_SOCKS_EXIT_SSH ? 0
+                                               : (g_hover == HIT_SOCKS_EXIT_DIRECT
+                                                      ? 1 : -1));
 
     rect_set(&rc, right_x, y, right_x + col_w, y + label_h);
     socks_label(dc, rc, L"认证", pf_theme_cur.muted);
     rect_set(&sw, right_x, rc.bottom + pf_ui_px(9), right_x + pf_ui_px(40),
              rc.bottom + pf_ui_px(31));
     hit_add(HIT_SOCKS_AUTH, sw);
-    pf_ui_switch(dc, sw, g_socks_auth);
+    pf_ui_switch(dc, sw, g_socks_auth, g_hover == HIT_SOCKS_AUTH);
     rect_set(&rc, sw.right + pf_ui_px(10), sw.top, right_x + col_w, sw.bottom);
     socks_label(dc, rc, L"用户名 / 密码（RFC 1929）", pf_theme_cur.muted);
 
@@ -5902,52 +6268,116 @@ static void draw_socks_page(HDC dc)
                DT_NOPREFIX);
 }
 
-static void draw_shell(HDC dc)
+static void draw_page_pane(HDC dc)
 {
-    pf_ui_fill(dc, &g_layout.rail, pf_theme_cur.bg_soft);
-    pf_ui_fill(dc, &g_layout.stage, pf_theme_cur.bg);
-    pf_ui_line(dc, g_layout.rail.right - 1, g_layout.rail.top,
-               g_layout.rail.right - 1, g_layout.rail.bottom,
-               pf_theme_cur.line);
+    RECT tab = g_layout.page_tabs;
 
-    draw_rail(dc);
-    {
-        RECT tab = g_layout.page_tabs;
-        tab.right = tab.left + pf_ui_px(176);
-        hit_add(HIT_PAGE_FORWARD, tab);
-        pf_ui_button(dc, tab, L"端口转发 / SOCKS5",
-                     g_rule_tab < 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                     control_part(HIT_PAGE_FORWARD));
-        tab.left = tab.right + pf_ui_px(8);
-        tab.right = tab.left + pf_ui_px(92);
-        hit_add(HIT_RULE_TAB_TERM, tab);
-        pf_ui_button(dc, tab, L"终端",
-                     g_rule_tab == 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                     control_part(HIT_RULE_TAB_TERM));
-        tab.left = tab.right + pf_ui_px(8);
-        tab.right = tab.left + pf_ui_px(92);
-        hit_add(HIT_PAGE_SFTP, tab);
-        pf_ui_button(dc, tab, L"SFTP", g_rule_tab == 3 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST, control_part(HIT_PAGE_SFTP));
-        tab.left = tab.right + pf_ui_px(8);
-        tab.right = tab.left + pf_ui_px(120);
-        hit_add(HIT_PAGE_SOCKS_SERVER, tab);
-        pf_ui_button(dc, tab, L"SOCKS5 服务",
-                     g_rule_tab == 4 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                     control_part(HIT_PAGE_SOCKS_SERVER));
-    }
+    tab.right = tab.left + pf_ui_px(176);
+    hit_add(HIT_PAGE_FORWARD, tab);
+    pf_ui_button(dc, tab, L"端口转发 / SOCKS5",
+                 g_rule_tab < 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
+                 control_part(HIT_PAGE_FORWARD));
+    tab.left = tab.right + pf_ui_px(8);
+    tab.right = tab.left + pf_ui_px(92);
+    hit_add(HIT_RULE_TAB_TERM, tab);
+    pf_ui_button(dc, tab, L"终端",
+                 g_rule_tab == 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
+                 control_part(HIT_RULE_TAB_TERM));
+    tab.left = tab.right + pf_ui_px(8);
+    tab.right = tab.left + pf_ui_px(92);
+    hit_add(HIT_PAGE_SFTP, tab);
+    pf_ui_button(dc, tab, L"SFTP", g_rule_tab == 3 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST, control_part(HIT_PAGE_SFTP));
+    tab.left = tab.right + pf_ui_px(8);
+    tab.right = tab.left + pf_ui_px(120);
+    hit_add(HIT_PAGE_SOCKS_SERVER, tab);
+    pf_ui_button(dc, tab, L"SOCKS5 服务",
+                 g_rule_tab == 4 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
+                 control_part(HIT_PAGE_SOCKS_SERVER));
+
     if (g_rule_tab == 4) {
         draw_socks_page(dc);
     } else {
         if (g_rule_tab < 2) draw_hero(dc);
         if (g_rule_tab != 3) draw_rules(dc);
-        if (g_rule_tab < 2) draw_console(dc);
     }
     {
         RECT area = g_layout.stage;
         area.top = g_layout.page_tabs.bottom + pf_ui_px(12);
         pf_ui_sftp_layout(g_window, area, g_rule_tab == 3);
     }
-    draw_status(dc);
+}
+
+static COLORREF pane_background(int pane)
+{
+    return pane == PF_PANE_PAGE || pane == PF_PANE_CONSOLE
+               ? pf_theme_cur.bg
+               : pf_theme_cur.bg_soft;
+}
+
+/* Paints one pane. The buffer covers only the invalid rectangle and its
+   origin is moved so the drawing code keeps using main-window coordinates. */
+static void paint_pane(HWND window, int pane)
+{
+    PAINTSTRUCT ps;
+    pf_ui_buffer buffer;
+
+    BeginPaint(window, &ps);
+    if (ps.rcPaint.right <= ps.rcPaint.left ||
+        ps.rcPaint.bottom <= ps.rcPaint.top) {
+        EndPaint(window, &ps);
+        return;
+    }
+    g_hit_pane = pane;
+    hit_reset();
+    if (pf_ui_buffer_begin(ps.hdc, &ps.rcPaint, pane_background(pane),
+                           &buffer)) {
+        SetViewportOrgEx(buffer.dc,
+                         -(g_pane_rects[pane].left + ps.rcPaint.left),
+                         -(g_pane_rects[pane].top + ps.rcPaint.top), NULL);
+        switch (pane) {
+        case PF_PANE_RAIL:
+            pf_ui_line(buffer.dc, g_layout.rail.right - 1, g_layout.rail.top,
+                       g_layout.rail.right - 1, g_layout.rail.bottom,
+                       pf_theme_cur.line);
+            draw_rail(buffer.dc);
+            break;
+        case PF_PANE_PAGE:
+            draw_page_pane(buffer.dc);
+            break;
+        case PF_PANE_CONSOLE:
+            draw_console(buffer.dc);
+            break;
+        default:
+            draw_status(buffer.dc);
+            break;
+        }
+        /* BitBlt source coordinates are logical and would be moved by the
+           viewport origin, so it is reset before the buffer is blitted. */
+        SetViewportOrgEx(buffer.dc, 0, 0, NULL);
+        pf_ui_buffer_end(&buffer, &ps.rcPaint);
+    }
+    EndPaint(window, &ps);
+}
+
+static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM wparam,
+                                  LPARAM lparam)
+{
+    switch (message) {
+    case WM_NCHITTEST:
+        /* Mouse input belongs to the shell window below; the panes only draw. */
+        return HTTRANSPARENT;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SIZE:
+        InvalidateRect(window, NULL, FALSE);
+        return 0;
+    case WM_PAINT:
+        paint_pane(window,
+                   (int)(INT_PTR)GetWindowLongPtrW(window, GWLP_USERDATA));
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
 }
 
 static wchar_t *dup_wide(const wchar_t *text)
@@ -5977,6 +6407,7 @@ static void log_append(int level, const wchar_t *text)
         return;
     g_log_level[idx] = level;
     g_log_count++;
+    g_log_matches_dirty = 1;
     if (!g_log_autoscroll &&
         (g_log_filter == LOG_FILTER_ALL ||
          log_category(level, text) == g_log_filter))
@@ -5994,6 +6425,8 @@ static void free_log(void)
     g_log_head = 0;
     g_log_count = 0;
     g_log_offset = 0;
+    g_log_match_count = 0;
+    g_log_matches_dirty = 1;
 }
 
 /* Copies the lines currently visible under the active filter, oldest first.
@@ -6008,11 +6441,11 @@ static int ui_log_copy(void)
     int copied = 0;
     int first = 1;
 
-    for (unsigned i = 0; i < g_log_count; i++) {
-        unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
+    log_matches_update();
+    for (unsigned i = 0; i < g_log_match_count; i++) {
+        unsigned idx = g_log_matches[i];
 
-        if (log_line_matches(idx))
-            chars += wcslen(g_log[idx]) + 2;
+        chars += wcslen(g_log[idx]) + 2;
     }
     if (chars == 0) {
         MessageBeep(MB_ICONINFORMATION);
@@ -6022,12 +6455,10 @@ static int ui_log_copy(void)
     if (joined == NULL)
         return 0;
     cursor = joined;
-    for (unsigned i = 0; i < g_log_count; i++) {
-        unsigned idx = (g_log_head + i) % PF_UI_LOG_LINES;
+    for (unsigned i = 0; i < g_log_match_count; i++) {
+        unsigned idx = g_log_matches[i];
         size_t n;
 
-        if (!log_line_matches(idx))
-            continue;
         n = wcslen(g_log[idx]);
         /* One separator between kept lines only: filtered-out lines must not
            leave trailing or doubled blank rows in the pasted text. */
@@ -6091,33 +6522,61 @@ static void free_term(void)
     g_term_scroll = 0;
 }
 
-static LRESULT handle_close(HWND window)
+int pf_ui_close_ask(void)
 {
-    MSG message;
     int choice;
 
-    if (!g_quit_forced) {
-        choice = close_confirm(window);
-        if (choice == CLOSE_HIT_CANCEL)
-            return 0;
-        if (choice == CLOSE_HIT_TRAY) {
-            ShowWindow(window, SW_HIDE);
-            pf_tray_balloon(L"端口转发系统", L"已最小化到托盘，转发继续运行。");
-            return 0;
-        }
-        g_quit_forced = 1;
+    if (g_quit_forced)
+        return PF_UI_CLOSE_QUIT;
+    choice = close_confirm(shell_window());
+    if (choice == CLOSE_HIT_CANCEL)
+        return PF_UI_CLOSE_CANCEL;
+    if (choice == CLOSE_HIT_TRAY) {
+        ShowWindow(shell_window(), SW_HIDE);
+        pf_tray_balloon(L"端口转发系统", L"已最小化到托盘，转发继续运行。");
+        return PF_UI_CLOSE_TRAY;
     }
+    g_quit_forced = 1;
+    return PF_UI_CLOSE_QUIT;
+}
+
+void pf_ui_shutdown(void)
+{
+    MSG message;
 
     pf_app_shutdown();
-    while (PeekMessageW(&message, window, PF_WM_APP_LOG, PF_WM_APP_LOG,
+    while (PeekMessageW(&message, g_window, PF_WM_APP_LOG, PF_WM_APP_LOG,
                        PM_REMOVE))
         free((wchar_t *)message.lParam);
-    while (PeekMessageW(&message, window, PF_WM_APP_TERM, PF_WM_APP_TERM,
+    while (PeekMessageW(&message, g_window, PF_WM_APP_TERM, PF_WM_APP_TERM,
                        PM_REMOVE))
         free((wchar_t *)message.lParam);
-    while (PeekMessageW(&message, window, PF_WM_APP_TERM_RAW,
+    while (PeekMessageW(&message, g_window, PF_WM_APP_TERM_RAW,
                        PF_WM_APP_TERM_RAW, PM_REMOVE))
         free((pf_term_packet *)message.lParam);
+}
+
+void pf_ui_apply_dpi(UINT dpi)
+{
+    hide_settings_popup();
+    if (pf_theme_set_dpi(dpi)) {
+        if (g_term_font != NULL) {
+            DeleteObject(g_term_font);
+            g_term_font = NULL;
+            terminal_font_get();
+        }
+        layout_window();
+        terminal_schedule_resize();
+    }
+    InvalidateRect(g_window, NULL, FALSE);
+}
+
+static LRESULT handle_close(HWND window)
+{
+    if (pf_ui_close_ask() != PF_UI_CLOSE_QUIT)
+        return 0;
+
+    pf_ui_shutdown();
     DestroyWindow(window);
     return 0;
 }
@@ -6142,6 +6601,8 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         g_window = window;
         if (pf_theme_init(window) != 0)
             return -1;
+        if (create_panes(window) != 0)
+            return -1;
         layout_window();
         g_taskbar_msg = RegisterWindowMessageW(L"TaskbarCreated");
         if (pf_tray_init(window) != 0)
@@ -6155,12 +6616,13 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         hide_settings_popup();
         menu_hide();
         toast_hide();
+        g_row_hover = -1;
         layout_window();
         if (g_rule_tab == 2)
             terminal_schedule_resize();
         InvalidateRect(window, NULL, FALSE);
         if (wparam == SIZE_MINIMIZED && g_snap.start_minimized) {
-            ShowWindow(window, SW_HIDE);
+            ShowWindow(shell_window(), SW_HIDE);
             pf_tray_balloon(L"端口转发系统",
                             L"已最小化到托盘，转发继续运行。");
         }
@@ -6224,20 +6686,23 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             field_click(g_field_drag, x, 1);
             return 0;
         }
+        {
+            int row = (g_rule_tab < 2 &&
+                       PtInRect(&g_layout.rules_body, (POINT){x, y}))
+                          ? rule_row_at(y) : -1;
+
+            if (row != g_row_hover) {
+                g_row_hover = row;
+                InvalidateRect(window, &g_layout.rules_body, FALSE);
+            }
+        }
         if (id != g_hover || index != g_hover_index) {
-            int was_rules = hit_in_rules(g_hover) || g_hover == HIT_HERO_START ||
-                             g_hover == HIT_HERO_STOP;
-            int is_rules = hit_in_rules(id) || id == HIT_HERO_START ||
-                           id == HIT_HERO_STOP;
+            pf_hit_id previous = g_hover;
 
             g_hover = id;
             g_hover_index = index;
-            if (was_rules || is_rules)
-                InvalidateRect(window, &g_layout.rules, FALSE);
-            if (hit_in_console(g_hover) || hit_in_console(id))
-                InvalidateRect(window, &g_layout.console, FALSE);
-            InvalidateRect(window, &g_layout.rail_card1, FALSE);
-            InvalidateRect(window, &g_layout.hero, FALSE);
+            hover_invalidate(previous);
+            hover_invalidate(id);
         }
         track.cbSize = sizeof(track);
         track.dwFlags = TME_LEAVE;
@@ -6247,6 +6712,10 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     }
     case WM_MOUSELEAVE:
+        if (g_row_hover != -1) {
+            g_row_hover = -1;
+            InvalidateRect(window, &g_layout.rules_body, FALSE);
+        }
         if (g_hover != HIT_NONE || g_hover_index != -1) {
             int was_console = hit_in_console(g_hover);
 
@@ -6257,6 +6726,8 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             InvalidateRect(window, &g_layout.rail_card1, FALSE);
             InvalidateRect(window, &g_layout.rules, FALSE);
             InvalidateRect(window, &g_layout.hero, FALSE);
+            InvalidateRect(window, &g_layout.page_tabs, FALSE);
+            InvalidateRect(window, &g_layout.rail_settings, FALSE);
         }
         return 0;
     case WM_MOUSEWHEEL: {
@@ -6301,6 +6772,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             g_rule_scroll = 0;
         if (g_rule_scroll > max_scroll)
             g_rule_scroll = max_scroll;
+        g_row_hover = -1;
         InvalidateRect(window, &g_layout.rules_body, FALSE);
         return 0;
     }
@@ -6564,47 +7036,34 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        RECT client;
-        pf_ui_buffer buffer;
+        RECT update;
+        int has_update;
 
+        /* Every pixel is owned by a pane, so the update region is handed over
+           to them and the shell window itself draws nothing. The region is
+           read before BeginPaint, because the paint clip is already empty
+           where the child panes cover the window. */
+        has_update = GetUpdateRect(window, &update, FALSE);
         BeginPaint(window, &ps);
-        GetClientRect(window, &client);
-        hit_reset();
-        if (pf_ui_buffer_begin(ps.hdc, &client, pf_theme_cur.bg, &buffer)) {
-            IntersectClipRect(buffer.dc, ps.rcPaint.left, ps.rcPaint.top,
-                              ps.rcPaint.right, ps.rcPaint.bottom);
-            draw_shell(buffer.dc);
-            pf_ui_buffer_end(&buffer, &client);
-        }
+        if (has_update && !IsRectEmpty(&update))
+            ui_invalidate(&update);
         EndPaint(window, &ps);
         return 0;
     }
     case WM_DPICHANGED: {
         RECT *suggested = (RECT *)lparam;
 
-        hide_settings_popup();
-        if (pf_theme_set_dpi(HIWORD(wparam))) {
-            if (g_term_font != NULL) {
-                DeleteObject(g_term_font);
-                g_term_font = NULL;
-                terminal_font_get();
-            }
-            layout_window();
-            terminal_schedule_resize();
-        }
+        pf_ui_apply_dpi(HIWORD(wparam));
         SetWindowPos(window, NULL, suggested->left, suggested->top,
                      suggested->right - suggested->left,
                      suggested->bottom - suggested->top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        InvalidateRect(window, NULL, FALSE);
         return 0;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *info = (MINMAXINFO *)lparam;
-        UINT dpi = pf_theme_dpi();
 
-        info->ptMinTrackSize.x = MulDiv(1000, (int)dpi, 96);
-        info->ptMinTrackSize.y = MulDiv(660, (int)dpi, 96);
+        pf_ui_min_track_size(window, &info->ptMinTrackSize);
         return 0;
     }
     case PF_WM_APP_LOG:
@@ -6620,20 +7079,20 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         free((wchar_t *)lparam);
         return 0;
     case PF_WM_APP_RESTORE:
-        if (IsIconic(window))
-            ShowWindow(window, SW_RESTORE);
-        SetForegroundWindow(window);
+        if (IsIconic(shell_window()))
+            ShowWindow(shell_window(), SW_RESTORE);
+        SetForegroundWindow(shell_window());
         return 0;
     case PF_WM_TRAY_EVENT:
         pf_tray_handle(wparam, lparam);
         return 0;
     case PF_WM_TRAY_TOGGLE:
-        if (IsWindowVisible(window) && !IsIconic(window)) {
-            ShowWindow(window, SW_HIDE);
+        if (IsWindowVisible(shell_window()) && !IsIconic(shell_window())) {
+            ShowWindow(shell_window(), SW_HIDE);
         } else {
-            ShowWindow(window, SW_SHOW);
-            ShowWindow(window, SW_RESTORE);
-            SetForegroundWindow(window);
+            ShowWindow(shell_window(), SW_SHOW);
+            ShowWindow(shell_window(), SW_RESTORE);
+            SetForegroundWindow(shell_window());
         }
         return 0;
     case PF_WM_TRAY_CONNECT:
@@ -6655,10 +7114,21 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         ui_save_settings();
         pf_log_write(PF_LOG_INFO, "系统即将结束会话，已保存当前配置");
         return TRUE;
-    case WM_CLOSE:
+    case WM_CLOSE: {
+        /* Hosted in the MFC frame: the frame owns the top-level window, so its
+           own close handling must run (tray commands post WM_CLOSE here). */
+        HWND root = GetAncestor(window, GA_ROOT);
+
+        if (root != NULL && root != window) {
+            PostMessageW(root, WM_CLOSE, 0, 0);
+            return 0;
+        }
         return handle_close(window);
+    }
     case WM_DESTROY:
         KillTimer(window, PF_UI_TIMER_POLL);
+        for (int pane = 0; pane < PF_PANE_COUNT; pane++)
+            g_panes[pane] = NULL;
         pf_tray_shutdown();
         free_log();
         free_term();

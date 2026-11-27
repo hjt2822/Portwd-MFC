@@ -18,6 +18,12 @@ if(MSVC)
     # The bundled projects declare older policy versions; keep CMP0091 NEW so
     # the runtime library selection above also applies inside them.
     set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+    # Only the MFC shell needs a C++ compiler; the C build stays available for
+    # toolchains that ship none.
+    enable_language(CXX)
+    set(CMAKE_CXX_STANDARD 17)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+    set(CMAKE_CXX_EXTENSIONS OFF)
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/third_party_msvc.cmake")
 else()
     set(PF_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
@@ -81,6 +87,11 @@ if(MSVC)
     set(PF_RC_INCLUDE_FLAG "/I")
     set(PF_GUI_LINK_OPTIONS "/ENTRY:wWinMainCRTStartup")
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+    # Every source file is UTF-8. Targets that do not list PF_WARN_FLAGS still
+    # contain Chinese string literals, which cl otherwise decodes with the
+    # active code page and rejects with C2001. The language guard keeps the
+    # flag away from rc.exe.
+    add_compile_options("$<$<COMPILE_LANGUAGE:C>:/utf-8>")
 else()
     set(PF_WARN_FLAGS -Wall -Wextra -Wpedantic)
     set(PF_RC_INCLUDE_FLAG "-I")
@@ -125,30 +136,62 @@ set_source_files_properties(res/portfwd.rc PROPERTIES
     COMPILE_FLAGS "${PF_RC_INCLUDE_FLAG}${CMAKE_CURRENT_SOURCE_DIR}/res"
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/portfwd.ico")
 
-# ---- tests -------------------------------------------------------------
-enable_testing()
+if(MSVC)
+    # MSVC's windows.h still pulls in the winsock 1 header, and the sources and
+    # libssh headers that include <winsock2.h> afterwards then fail with C2375
+    # (redefinition of the socket API). pf_core's public headers include both,
+    # so the define is PUBLIC and every consumer inherits it.
+    target_compile_definitions(pf_core PUBLIC WIN32_LEAN_AND_MEAN)
+    # res/portfwd.rc embeds the application manifest (DPI awareness, common
+    # controls v6). The linker would embed a second one, which CVTRES rejects
+    # with CVT1100 (duplicate MANIFEST resource), so leave manifest generation
+    # to the resource script.
+    target_link_options(portfwd PRIVATE "/MANIFEST:NO")
+endif()
 
-add_executable(probe_ssh tests/probe_ssh.c)
-target_link_libraries(probe_ssh PRIVATE pf_deps)
+# ---- MFC shell ----------------------------------------------------------
+# Stage 1 of the migration: an MFC frame hosts the existing window unchanged,
+# so the drawing and input code is shared with the Win32 build above. Static
+# MFC (flag 1) matches the /MT runtime; linking uafxcw explicitly keeps the
+# static flavour working with generators that ignore CMAKE_MFC_FLAG.
+if(MSVC)
+    set(CMAKE_MFC_FLAG 1)
+    add_executable(portfwd_mfc WIN32
+        src/ui/mfc_shell.cpp
+        src/app.c
+        src/ui/ui_theme.c
+        src/ui/ui_controls.c
+        src/ui/ui_tray.c
+        src/ui/ui_main.c
+        src/ui/ui_sftp.c
+        res/portfwd.rc)
+    target_compile_definitions(portfwd_mfc PRIVATE
+        UNICODE _UNICODE WINVER=0x0A00 _WIN32_WINNT=0x0A00)
+    target_compile_options(portfwd_mfc PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:/W3>"
+        "$<$<COMPILE_LANGUAGE:C>:/utf-8>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/W3>"
+        "$<$<COMPILE_LANGUAGE:CXX>:/utf-8>")
+    target_include_directories(portfwd_mfc PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/ui")
+    target_link_libraries(portfwd_mfc PRIVATE
+        pf_core dwmapi uxtheme comdlg32 shell32 advapi32
+        "$<$<CONFIG:Debug>:uafxcwd>$<$<NOT:$<CONFIG:Debug>>:uafxcw>")
+    target_link_options(portfwd_mfc PRIVATE ${PF_GUI_LINK_OPTIONS} "/MANIFEST:NO")
+endif()
 
-add_executable(inspect_config tools/inspect_config.c)
-target_link_libraries(inspect_config PRIVATE pf_core)
+# ---- optional loopback GUI verification tool ----------------------------
+option(PF_BUILD_TOOLS "Build the loopback SSH server for manual GUI checks" OFF)
+if(PF_BUILD_TOOLS)
+    add_executable(mock_sshd_run tools/mock_run.c tests/mock_sshd.c)
+    target_include_directories(mock_sshd_run PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    target_link_libraries(mock_sshd_run PRIVATE pf_core)
+endif()
 
-# Manual acceptance tool. Credentials come from the environment at run time;
-# the target is never registered with CTest.
-add_executable(real_check tools/real_check.c)
-target_link_libraries(real_check PRIVATE pf_core)
-
-# Loopback sshd used only to exercise the GUI by hand.
-add_executable(mock_sshd_run tools/mock_run.c tests/mock_sshd.c)
-target_include_directories(mock_sshd_run PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
-target_link_libraries(mock_sshd_run PRIVATE pf_core)
-
-# GUI used to check real-server connectivity by hand.
-add_executable(ssh_test_gui WIN32 tools/ssh_test_gui.c)
-target_link_libraries(ssh_test_gui PRIVATE pf_core)
-target_link_options(ssh_test_gui PRIVATE ${PF_GUI_LINK_OPTIONS})
-
+# ---- optional regression tests ------------------------------------------
+option(BUILD_TESTING "Build regression tests" OFF)
+include(CTest)
+if(BUILD_TESTING)
 add_executable(test_legacy_rc4 tests/test_legacy_rc4.c)
 target_link_libraries(test_legacy_rc4 PRIVATE pf_core)
 
@@ -203,3 +246,4 @@ add_test(NAME config COMMAND test_config)
 add_test(NAME log COMMAND test_log)
 add_test(NAME ssh_client COMMAND test_ssh_client)
 set_tests_properties(ssh_client PROPERTIES TIMEOUT 120)
+endif()
