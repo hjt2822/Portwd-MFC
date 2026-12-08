@@ -224,14 +224,16 @@ static void paint_panel(HDC dc)
 {
     RECT rc, r, path; wchar_t text[1200], done[48], total[48];
     int p=pf_ui_px(16), end;
-    GetClientRect(panel_window,&rc); pf_ui_panel(dc,rc);
+    GetClientRect(panel_window,&rc);
+    pf_ui_fill(dc,&rc,pf_theme_cur.bg);
+    pf_ui_card(dc,rc,0);
     r=(RECT){p,p,rc.right-p-pf_ui_px(184),p+pf_ui_px(24)};
     pf_ui_text(dc,pf_theme_cur.body_semi,pf_theme_cur.text,L"远程文件",r,DT_SINGLELINE|DT_VCENTER);
     r.top+=pf_ui_px(28); r.bottom=r.top+pf_ui_px(20);
     pf_ui_text(dc,pf_theme_cur.body,pf_theme_cur.muted,L"独立 SFTP 会话，不影响端口转发",r,DT_SINGLELINE|DT_END_ELLIPSIS);
     r=(RECT){p+pf_ui_px(76),p,rc.right-p-pf_ui_px(184),p+pf_ui_px(24)};
     if(r.right-r.left>=pf_ui_px(100)) {
-        r.right=r.left+pf_ui_px(100);
+        r.right=r.left+pf_ui_px(120);
         pf_ui_badge(dc,r,snapshot.busy?L"正在处理":snapshot.connected?L"SFTP 已连接":L"SFTP 未连接",
             snapshot.busy?PF_BADGE_BUSY:snapshot.connected?PF_BADGE_ON:PF_BADGE_IDLE);
     }

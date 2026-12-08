@@ -23,6 +23,7 @@ typedef struct {
     COLORREF panel_hi;
     COLORREF panel_2;
     COLORREF panel_3;
+    COLORREF panel_raised;
     COLORREF panel_hover;
     COLORREF line;
     COLORREF line_2;
@@ -75,6 +76,9 @@ typedef struct {
     HFONT mono;
     HFONT mono_small;
     HFONT mono_semi;
+    /* Small Chinese label font for table headers; the mono faces have no CJK
+       glyphs and fall back to an unrelated system face. */
+    HFONT head_sm;
     HFONT connection_label;
     HFONT connection_input;
     HFONT connection_option;
@@ -102,6 +106,9 @@ void pf_ui_frame(HDC dc, const RECT *rc, COLORREF color);
 void pf_ui_line(HDC dc, int x1, int y1, int x2, int y2, COLORREF color);
 void pf_ui_round(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border);
 void pf_ui_panel(HDC dc, RECT rc);
+/* Rounded card. `raised` switches to the elevated surface used by the focal
+   card of a page; the corners keep whatever the pane painted underneath. */
+void pf_ui_card(HDC dc, RECT rc, int raised);
 void pf_ui_text(HDC dc, HFONT font, COLORREF color, const wchar_t *text,
                 RECT rc, UINT format);
 

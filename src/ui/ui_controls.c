@@ -15,6 +15,15 @@ int pf_ui_text_width(HDC dc, HFONT font, const wchar_t *text)
     return size.cx;
 }
 
+static COLORREF blend_color(COLORREF from, COLORREF to, int amount)
+{
+    int r = (GetRValue(from) * (255 - amount) + GetRValue(to) * amount) / 255;
+    int g = (GetGValue(from) * (255 - amount) + GetGValue(to) * amount) / 255;
+    int b = (GetBValue(from) * (255 - amount) + GetBValue(to) * amount) / 255;
+
+    return RGB(r, g, b);
+}
+
 static void button_colors(pf_button_kind kind, pf_part_state state,
                           COLORREF *fill, COLORREF *border, COLORREF *text)
 {
@@ -25,17 +34,15 @@ static void button_colors(pf_button_kind kind, pf_part_state state,
     switch (kind) {
     case PF_BUTTON_PRIMARY:
         *fill = pf_theme_cur.lime;
-        *border = pf_theme_cur.lime;
+        *border = PF_COLOR_NONE;
         *text = pf_theme_cur.on_lime;
         if (state == PF_PART_HOVER) {
             *fill = pf_theme_cur.lime_hover;
-            *border = pf_theme_cur.lime_hover;
         } else if (state == PF_PART_PRESSED) {
             *fill = pf_theme_cur.lime_pressed;
-            *border = pf_theme_cur.lime_pressed;
         } else if (state == PF_PART_DISABLED) {
-            *fill = pf_theme_cur.panel_2;
-            *border = pf_theme_cur.line;
+            *fill = pf_theme_cur.bg_soft;
+            *border = pf_theme_cur.line_2;
             *text = pf_theme_cur.muted;
         }
         break;
@@ -53,7 +60,7 @@ static void button_colors(pf_button_kind kind, pf_part_state state,
         }
         break;
     case PF_BUTTON_GHOST:
-        *fill = pf_theme_cur.panel;
+        *fill = PF_COLOR_NONE;
         *text = pf_theme_cur.muted;
         if (state == PF_PART_HOVER) {
             *fill = pf_theme_cur.panel_hover;
@@ -76,7 +83,7 @@ static void button_colors(pf_button_kind kind, pf_part_state state,
         }
         break;
     case PF_BUTTON_TINY:
-        *fill = pf_theme_cur.panel;
+        *fill = PF_COLOR_NONE;
         *text = pf_theme_cur.muted;
         if (state == PF_PART_HOVER)
             *text = pf_theme_cur.text;
@@ -89,8 +96,8 @@ static void button_colors(pf_button_kind kind, pf_part_state state,
             *fill = pf_theme_cur.danger_hover;
         break;
     }
-    if (state == PF_PART_DISABLED)
-        *fill = pf_theme_cur.panel_2;
+    if (state == PF_PART_DISABLED && *fill != PF_COLOR_NONE)
+        *fill = pf_theme_cur.bg_soft;
 }
 
 void pf_ui_button(HDC dc, RECT rc, const wchar_t *label, pf_button_kind kind,
@@ -102,8 +109,35 @@ void pf_ui_button(HDC dc, RECT rc, const wchar_t *label, pf_button_kind kind,
     button_colors(kind, state, &fill, &border, &text);
     radius = (kind == PF_BUTTON_TINY) ? pf_ui_px(3) : pf_theme_cur.radius_button;
     pf_ui_round(dc, rc, radius, fill, border);
-    rc.left += pf_ui_px(6);
-    rc.right -= pf_ui_px(6);
+
+    /* A one pixel light lip on top and a matching shade at the bottom read as
+       a slightly raised control without adding gradients or shadows. */
+    if (kind != PF_BUTTON_GHOST && kind != PF_BUTTON_TINY &&
+        fill != PF_COLOR_NONE && state != PF_PART_DISABLED) {
+        int primary = kind == PF_BUTTON_PRIMARY;
+        int inset = radius + pf_ui_px(2);
+        RECT edge = rc;
+
+        edge.left += inset;
+        edge.right -= inset;
+        edge.top += 1;
+        edge.bottom = edge.top + 1;
+        if (edge.right > edge.left)
+            pf_ui_fill(dc, &edge,
+                       blend_color(fill, RGB(255, 255, 255),
+                                   primary ? 60 : 24));
+        edge = rc;
+        edge.left += inset;
+        edge.right -= inset;
+        edge.bottom -= 1;
+        edge.top = edge.bottom - 1;
+        if (edge.right > edge.left)
+            pf_ui_fill(dc, &edge,
+                       blend_color(fill, RGB(0, 0, 0), primary ? 34 : 16));
+    }
+
+    rc.left += pf_ui_px(kind == PF_BUTTON_TINY ? 4 : 6);
+    rc.right -= pf_ui_px(kind == PF_BUTTON_TINY ? 4 : 6);
     pf_ui_text(dc, pf_theme_cur.body_semi, text, label, rc,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                DT_NOPREFIX);
@@ -203,10 +237,10 @@ void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
         cell.left = x;
         cell.right = (i + 1 == count) ? inner.right : x + cell_w;
         if (i == selected)
-            pf_ui_round(dc, cell, pf_ui_px(5), pf_theme_cur.panel_2,
+            pf_ui_round(dc, cell, pf_ui_px(3), pf_theme_cur.panel_2,
                         pf_theme_cur.lime_dim);
         else if ((int)i == hovered)
-            pf_ui_round(dc, cell, pf_ui_px(5), pf_theme_cur.panel_hover,
+            pf_ui_round(dc, cell, pf_ui_px(3), pf_theme_cur.panel_hover,
                         PF_COLOR_NONE);
         text_rc = cell;
         pf_ui_text(dc, pf_theme_cur.connection_option,
@@ -273,10 +307,10 @@ void pf_ui_badge(HDC dc, RECT rc, const wchar_t *label, pf_badge_kind kind)
     }
 
     pf_ui_round(dc, rc, pf_theme_cur.radius_chip, fill, border);
-    dot_rc.left = rc.left + pf_ui_px(7);
-    dot_rc.right = dot_rc.left + pf_ui_px(5);
-    dot_rc.top = (rc.top + rc.bottom) / 2 - pf_ui_px(2);
-    dot_rc.bottom = dot_rc.top + pf_ui_px(5);
+    dot_rc.left = rc.left + pf_ui_px(8);
+    dot_rc.right = dot_rc.left + pf_ui_px(6);
+    dot_rc.top = (rc.top + rc.bottom) / 2 - pf_ui_px(3);
+    dot_rc.bottom = dot_rc.top + pf_ui_px(6);
     {
         HBRUSH brush = CreateSolidBrush(dot);
         HGDIOBJ old = SelectObject(dc, brush);
@@ -285,9 +319,9 @@ void pf_ui_badge(HDC dc, RECT rc, const wchar_t *label, pf_badge_kind kind)
         DeleteObject(brush);
     }
     text_rc = rc;
-    text_rc.left += pf_ui_px(18);
-    text_rc.right -= pf_ui_px(6);
-    pf_ui_text(dc, pf_theme_cur.mono_small, text, label, text_rc,
+    text_rc.left += pf_ui_px(20);
+    text_rc.right -= pf_ui_px(7);
+    pf_ui_text(dc, pf_theme_cur.body_sm, text, label, text_rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                DT_NOPREFIX);
 }

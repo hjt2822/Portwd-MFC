@@ -119,7 +119,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
     UpdateWindow(window);
 
     pf_log_write(PF_LOG_INFO,
-                 "主窗口已启动，DPI=%u，默认尺寸 1120×740（超出工作区时收缩），最小尺寸 1000×660",
+                 "主窗口已启动，DPI=%u，默认尺寸 1200×740（超出工作区时收缩），最小尺寸 1000×660",
                  (unsigned)(dpi != 0 ? dpi : 96));
 
     while (GetMessageW(&message, NULL, 0, 0) > 0) {

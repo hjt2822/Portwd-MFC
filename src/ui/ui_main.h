@@ -40,7 +40,7 @@ void pf_ui_shutdown(void);
    here instead, because child windows do not receive one. */
 void pf_ui_apply_dpi(UINT dpi);
 
-/* Default window rectangle: 1120x740 logical pixels, centred on and clamped
+/* Default window rectangle: 1200x740 logical pixels, centred on and clamped
    to the primary monitor work area. Used by both shells before the window
    exists and again once its DPI is known. */
 void pf_ui_default_window_rect(UINT dpi, RECT *rc);

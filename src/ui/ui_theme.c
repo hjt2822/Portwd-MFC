@@ -13,7 +13,9 @@
 pf_theme pf_theme_cur;
 
 static HWND g_theme_window;
-static pf_theme_kind g_theme_kind = PF_THEME_LIGHT;
+/* Keep the persisted ocean slot for the cool-toned workbench. */
+#define PF_THEME_INITIAL PF_THEME_OCEAN
+static pf_theme_kind g_theme_kind = PF_THEME_INITIAL;
 
 /* One reusable back buffer. The shell repaints small regions on every hover
    step, so keeping a DC and bitmap around avoids per-paint GDI allocation.
@@ -63,22 +65,23 @@ static void apply_frame(pf_theme_kind kind)
 
 static void palette_forest(void)
 {
-    pf_theme_cur.bg = RGB(8, 11, 10);
-    pf_theme_cur.bg_soft = RGB(11, 16, 14);
+    pf_theme_cur.bg = RGB(9, 13, 12);
+    pf_theme_cur.bg_soft = RGB(12, 18, 16);
     pf_theme_cur.bg_input = RGB(10, 16, 14);
-    pf_theme_cur.panel = RGB(13, 20, 18);
-    pf_theme_cur.panel_hi = RGB(20, 29, 26);
-    pf_theme_cur.panel_2 = RGB(16, 25, 23);
-    pf_theme_cur.panel_3 = RGB(19, 30, 26);
-    pf_theme_cur.panel_hover = RGB(19, 31, 27);
-    pf_theme_cur.line = RGB(30, 42, 38);
-    pf_theme_cur.line_2 = RGB(43, 59, 53);
-    pf_theme_cur.line_hover = RGB(58, 81, 72);
-    pf_theme_cur.text = RGB(232, 241, 236);
-    pf_theme_cur.muted = RGB(147, 167, 159);
-    pf_theme_cur.faint = RGB(100, 122, 114);
-    pf_theme_cur.table_head = RGB(124, 144, 136);
-    pf_theme_cur.log_text = RGB(185, 201, 195);
+    pf_theme_cur.panel = RGB(16, 24, 21);
+    pf_theme_cur.panel_hi = RGB(24, 36, 31);
+    pf_theme_cur.panel_2 = RGB(19, 29, 26);
+    pf_theme_cur.panel_3 = RGB(23, 35, 31);
+    pf_theme_cur.panel_raised = RGB(21, 32, 28);
+    pf_theme_cur.panel_hover = RGB(24, 37, 33);
+    pf_theme_cur.line = RGB(33, 47, 42);
+    pf_theme_cur.line_2 = RGB(52, 70, 63);
+    pf_theme_cur.line_hover = RGB(72, 99, 88);
+    pf_theme_cur.text = RGB(236, 245, 240);
+    pf_theme_cur.muted = RGB(160, 180, 171);
+    pf_theme_cur.faint = RGB(118, 140, 130);
+    pf_theme_cur.table_head = RGB(140, 161, 151);
+    pf_theme_cur.log_text = RGB(192, 208, 201);
 
     pf_theme_cur.lime = RGB(201, 244, 94);
     pf_theme_cur.lime_hover = RGB(214, 255, 117);
@@ -90,14 +93,14 @@ static void palette_forest(void)
     pf_theme_cur.red = RGB(255, 110, 110);
     pf_theme_cur.cyan = RGB(102, 224, 200);
     pf_theme_cur.blue = RGB(127, 182, 255);
-    pf_theme_cur.danger_bg = RGB(38, 19, 19);
-    pf_theme_cur.danger_border = RGB(89, 46, 46);
+    pf_theme_cur.danger_bg = RGB(42, 21, 21);
+    pf_theme_cur.danger_border = RGB(97, 51, 51);
     pf_theme_cur.danger_text = RGB(255, 166, 166);
-    pf_theme_cur.chip_bg = RGB(18, 26, 23);
+    pf_theme_cur.chip_bg = RGB(21, 30, 27);
     pf_theme_cur.chip_on_bg = RGB(30, 40, 24);
-    pf_theme_cur.chip_on_line = RGB(80, 96, 54);
-    pf_theme_cur.dot_off = RGB(61, 74, 68);
-    pf_theme_cur.switch_on = RGB(35, 48, 31);
+    pf_theme_cur.chip_on_line = RGB(90, 108, 62);
+    pf_theme_cur.dot_off = RGB(72, 87, 80);
+    pf_theme_cur.switch_on = RGB(40, 55, 36);
     pf_theme_cur.danger_hover = RGB(51, 24, 24);
     pf_theme_cur.badge_on_bg = RGB(14, 26, 18);
     pf_theme_cur.badge_on_line = RGB(42, 74, 53);
@@ -112,42 +115,44 @@ static void palette_forest(void)
 
 static void palette_ocean(void)
 {
-    pf_theme_cur.bg = RGB(7, 11, 18);
-    pf_theme_cur.bg_soft = RGB(10, 16, 26);
-    pf_theme_cur.bg_input = RGB(9, 15, 24);
-    pf_theme_cur.panel = RGB(12, 20, 32);
-    pf_theme_cur.panel_hi = RGB(22, 34, 50);
-    pf_theme_cur.panel_2 = RGB(15, 25, 39);
-    pf_theme_cur.panel_3 = RGB(18, 31, 47);
-    pf_theme_cur.panel_hover = RGB(20, 34, 51);
-    pf_theme_cur.line = RGB(26, 42, 62);
-    pf_theme_cur.line_2 = RGB(38, 58, 84);
-    pf_theme_cur.line_hover = RGB(52, 82, 116);
-    pf_theme_cur.text = RGB(230, 240, 250);
-    pf_theme_cur.muted = RGB(146, 168, 194);
-    pf_theme_cur.faint = RGB(99, 122, 150);
-    pf_theme_cur.table_head = RGB(126, 150, 180);
-    pf_theme_cur.log_text = RGB(184, 202, 222);
+    pf_theme_cur.bg = RGB(15, 23, 42);
+    pf_theme_cur.bg_soft = RGB(19, 29, 50);
+    pf_theme_cur.bg_input = RGB(13, 20, 36);
+    pf_theme_cur.panel = RGB(27, 35, 54);
+    pf_theme_cur.panel_hi = RGB(36, 46, 68);
+    pf_theme_cur.panel_2 = RGB(24, 32, 50);
+    pf_theme_cur.panel_3 = RGB(33, 43, 64);
+    pf_theme_cur.panel_raised = RGB(31, 41, 62);
+    pf_theme_cur.panel_hover = RGB(40, 52, 76);
+    pf_theme_cur.line = RGB(51, 65, 85);
+    pf_theme_cur.line_2 = RGB(71, 85, 105);
+    pf_theme_cur.line_hover = RGB(100, 116, 139);
+    pf_theme_cur.text = RGB(248, 250, 252);
+    pf_theme_cur.muted = RGB(148, 163, 184);
+    pf_theme_cur.faint = RGB(118, 132, 152);
+    pf_theme_cur.table_head = RGB(152, 168, 190);
+    pf_theme_cur.log_text = RGB(203, 213, 225);
 
-    pf_theme_cur.lime = RGB(86, 196, 255);
-    pf_theme_cur.lime_hover = RGB(120, 214, 255);
-    pf_theme_cur.lime_pressed = RGB(62, 170, 230);
-    pf_theme_cur.lime_dim = RGB(38, 74, 104);
-    pf_theme_cur.on_lime = RGB(6, 22, 36);
+    /* The legacy lime tokens represent the primary action, not status. */
+    pf_theme_cur.lime = RGB(98, 212, 231);
+    pf_theme_cur.lime_hover = RGB(132, 228, 245);
+    pf_theme_cur.lime_pressed = RGB(74, 186, 206);
+    pf_theme_cur.lime_dim = RGB(48, 104, 120);
+    pf_theme_cur.on_lime = RGB(8, 26, 34);
     pf_theme_cur.green = RGB(84, 224, 138);
-    pf_theme_cur.amber = RGB(241, 196, 83);
-    pf_theme_cur.red = RGB(255, 110, 110);
-    pf_theme_cur.cyan = RGB(102, 224, 200);
-    pf_theme_cur.blue = RGB(127, 182, 255);
-    pf_theme_cur.danger_bg = RGB(34, 20, 26);
-    pf_theme_cur.danger_border = RGB(82, 44, 54);
-    pf_theme_cur.danger_text = RGB(255, 166, 176);
-    pf_theme_cur.chip_bg = RGB(16, 27, 42);
-    pf_theme_cur.chip_on_bg = RGB(22, 42, 62);
-    pf_theme_cur.chip_on_line = RGB(52, 92, 128);
-    pf_theme_cur.dot_off = RGB(56, 72, 94);
-    pf_theme_cur.switch_on = RGB(28, 44, 62);
-    pf_theme_cur.danger_hover = RGB(48, 26, 32);
+    pf_theme_cur.amber = RGB(245, 201, 90);
+    pf_theme_cur.red = RGB(248, 113, 113);
+    pf_theme_cur.cyan = RGB(94, 234, 212);
+    pf_theme_cur.blue = RGB(125, 180, 255);
+    pf_theme_cur.danger_bg = RGB(40, 22, 28);
+    pf_theme_cur.danger_border = RGB(90, 47, 58);
+    pf_theme_cur.danger_text = RGB(255, 170, 180);
+    pf_theme_cur.chip_bg = pf_theme_cur.panel_2;
+    pf_theme_cur.chip_on_bg = RGB(30, 60, 72);
+    pf_theme_cur.chip_on_line = RGB(70, 120, 132);
+    pf_theme_cur.dot_off = RGB(105, 120, 140);
+    pf_theme_cur.switch_on = RGB(38, 74, 84);
+    pf_theme_cur.danger_hover = RGB(52, 28, 34);
     pf_theme_cur.badge_on_bg = RGB(14, 26, 18);
     pf_theme_cur.badge_on_line = RGB(42, 74, 53);
     pf_theme_cur.badge_on_text = RGB(166, 240, 189);
@@ -161,41 +166,42 @@ static void palette_ocean(void)
 
 static void palette_light(void)
 {
-    pf_theme_cur.bg = RGB(240, 243, 246);
-    pf_theme_cur.bg_soft = RGB(247, 249, 252);
+    pf_theme_cur.bg = RGB(241, 245, 249);
+    pf_theme_cur.bg_soft = RGB(248, 250, 252);
     pf_theme_cur.bg_input = RGB(255, 255, 255);
-    pf_theme_cur.panel = RGB(252, 253, 255);
+    pf_theme_cur.panel = RGB(255, 255, 255);
     pf_theme_cur.panel_hi = RGB(255, 255, 255);
-    pf_theme_cur.panel_2 = RGB(246, 248, 251);
-    pf_theme_cur.panel_3 = RGB(238, 243, 248);
-    pf_theme_cur.panel_hover = RGB(236, 242, 249);
-    pf_theme_cur.line = RGB(217, 225, 234);
-    pf_theme_cur.line_2 = RGB(198, 209, 222);
-    pf_theme_cur.line_hover = RGB(168, 182, 200);
-    pf_theme_cur.text = RGB(28, 36, 46);
-    pf_theme_cur.muted = RGB(86, 100, 116);
-    pf_theme_cur.faint = RGB(128, 142, 158);
-    pf_theme_cur.table_head = RGB(104, 118, 134);
-    pf_theme_cur.log_text = RGB(50, 62, 76);
+    pf_theme_cur.panel_2 = RGB(246, 249, 252);
+    pf_theme_cur.panel_3 = RGB(237, 242, 248);
+    pf_theme_cur.panel_raised = RGB(255, 255, 255);
+    pf_theme_cur.panel_hover = RGB(235, 241, 247);
+    pf_theme_cur.line = RGB(226, 232, 240);
+    pf_theme_cur.line_2 = RGB(203, 213, 225);
+    pf_theme_cur.line_hover = RGB(148, 163, 184);
+    pf_theme_cur.text = RGB(15, 23, 42);
+    pf_theme_cur.muted = RGB(71, 85, 105);
+    pf_theme_cur.faint = RGB(100, 116, 139);
+    pf_theme_cur.table_head = RGB(71, 85, 105);
+    pf_theme_cur.log_text = RGB(37, 50, 66);
 
-    pf_theme_cur.lime = RGB(46, 132, 74);
-    pf_theme_cur.lime_hover = RGB(60, 152, 88);
-    pf_theme_cur.lime_pressed = RGB(38, 112, 62);
-    pf_theme_cur.lime_dim = RGB(148, 192, 162);
+    pf_theme_cur.lime = RGB(14, 116, 144);
+    pf_theme_cur.lime_hover = RGB(17, 128, 155);
+    pf_theme_cur.lime_pressed = RGB(10, 98, 121);
+    pf_theme_cur.lime_dim = RGB(110, 170, 185);
     pf_theme_cur.on_lime = RGB(255, 255, 255);
-    pf_theme_cur.green = RGB(18, 144, 84);
-    pf_theme_cur.amber = RGB(196, 130, 12);
-    pf_theme_cur.red = RGB(206, 54, 54);
-    pf_theme_cur.cyan = RGB(20, 134, 152);
+    pf_theme_cur.green = RGB(17, 113, 69);
+    pf_theme_cur.amber = RGB(138, 88, 10);
+    pf_theme_cur.red = RGB(184, 47, 47);
+    pf_theme_cur.cyan = pf_theme_cur.lime;
     pf_theme_cur.blue = RGB(44, 102, 210);
     pf_theme_cur.danger_bg = RGB(253, 236, 236);
     pf_theme_cur.danger_border = RGB(230, 180, 180);
     pf_theme_cur.danger_text = RGB(176, 34, 34);
-    pf_theme_cur.chip_bg = RGB(238, 243, 248);
-    pf_theme_cur.chip_on_bg = RGB(230, 242, 233);
-    pf_theme_cur.chip_on_line = RGB(140, 186, 152);
-    pf_theme_cur.dot_off = RGB(176, 186, 196);
-    pf_theme_cur.switch_on = RGB(212, 232, 218);
+    pf_theme_cur.chip_bg = RGB(240, 245, 250);
+    pf_theme_cur.chip_on_bg = RGB(224, 242, 246);
+    pf_theme_cur.chip_on_line = RGB(110, 170, 185);
+    pf_theme_cur.dot_off = RGB(158, 174, 188);
+    pf_theme_cur.switch_on = RGB(204, 231, 238);
     pf_theme_cur.danger_hover = RGB(250, 222, 222);
     pf_theme_cur.badge_on_bg = RGB(226, 244, 232);
     pf_theme_cur.badge_on_line = RGB(150, 203, 168);
@@ -243,30 +249,34 @@ static void create_fonts(void)
     DeleteObject(pf_theme_cur.mono);
     DeleteObject(pf_theme_cur.mono_small);
     DeleteObject(pf_theme_cur.mono_semi);
+    DeleteObject(pf_theme_cur.head_sm);
     DeleteObject(pf_theme_cur.connection_label);
     DeleteObject(pf_theme_cur.connection_input);
     DeleteObject(pf_theme_cur.connection_option);
 
-    pf_theme_cur.body = make_font(12, FW_NORMAL, L"Segoe UI");
-    pf_theme_cur.body_sm = make_font(12, FW_NORMAL, L"Segoe UI");
-    pf_theme_cur.body_semi = make_font(12, FW_SEMIBOLD, L"Segoe UI");
-    pf_theme_cur.display = make_font(12, FW_SEMIBOLD, L"Microsoft YaHei UI");
-    pf_theme_cur.stat = make_font(12, FW_SEMIBOLD, L"Bahnschrift");
-    pf_theme_cur.stat_sm = make_font(12, FW_SEMIBOLD, L"Bahnschrift");
-    pf_theme_cur.mono = make_font(12, FW_NORMAL, L"Cascadia Mono");
+    pf_theme_cur.body = make_font(15, FW_NORMAL, L"Microsoft YaHei UI");
+    pf_theme_cur.body_sm = make_font(14, FW_NORMAL, L"Microsoft YaHei UI");
+    pf_theme_cur.body_semi = make_font(15, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    pf_theme_cur.display = make_font(20, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    /* Metrics use the mono face for tabular digits, so live counters such as
+       "0 B/s" and "00:00:00" do not jitter as values change. */
+    pf_theme_cur.stat = make_font(20, FW_SEMIBOLD, L"Cascadia Mono");
+    pf_theme_cur.stat_sm = make_font(15, FW_SEMIBOLD, L"Cascadia Mono");
+    pf_theme_cur.mono = make_font(13, FW_NORMAL, L"Cascadia Mono");
     pf_theme_cur.mono_small = make_font(12, FW_NORMAL, L"Cascadia Mono");
-    pf_theme_cur.mono_semi = make_font(12, FW_SEMIBOLD, L"Cascadia Mono");
-    pf_theme_cur.connection_label = make_font(12, FW_SEMIBOLD, L"Segoe UI");
-    pf_theme_cur.connection_input = make_font(12, FW_NORMAL, L"Segoe UI");
-    pf_theme_cur.connection_option = make_font(12, FW_SEMIBOLD, L"Segoe UI");
+    pf_theme_cur.mono_semi = make_font(13, FW_SEMIBOLD, L"Cascadia Mono");
+    pf_theme_cur.head_sm = make_font(12, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    pf_theme_cur.connection_label = make_font(13, FW_SEMIBOLD, L"Microsoft YaHei UI");
+    pf_theme_cur.connection_input = make_font(15, FW_NORMAL, L"Microsoft YaHei UI");
+    pf_theme_cur.connection_option = make_font(13, FW_SEMIBOLD, L"Microsoft YaHei UI");
     if (pf_theme_cur.display == NULL)
-        pf_theme_cur.display = make_font(12, FW_SEMIBOLD, L"Microsoft YaHei UI");
+        pf_theme_cur.display = make_font(18, FW_SEMIBOLD, L"Segoe UI");
     if (pf_theme_cur.stat == NULL)
-        pf_theme_cur.stat = make_font(12, FW_SEMIBOLD, L"Bahnschrift");
+        pf_theme_cur.stat = make_font(20, FW_SEMIBOLD, L"Segoe UI");
 
-    pf_theme_cur.radius_card = pf_ui_px(10);
-    pf_theme_cur.radius_button = pf_ui_px(6);
-    pf_theme_cur.radius_chip = pf_ui_px(3);
+    pf_theme_cur.radius_card = pf_ui_px(8);
+    pf_theme_cur.radius_button = pf_ui_px(4);
+    pf_theme_cur.radius_chip = pf_ui_px(6);
 }
 
 int pf_theme_init(HWND window)
@@ -277,9 +287,9 @@ int pf_theme_init(HWND window)
         pf_theme_cur.dpi = 96;
 
     g_theme_window = window;
-    g_theme_kind = PF_THEME_LIGHT;
-    palette_light();
-    apply_frame(PF_THEME_LIGHT);
+    g_theme_kind = PF_THEME_INITIAL;
+    paint_palette(g_theme_kind);
+    apply_frame(g_theme_kind);
 
     create_fonts();
     return pf_theme_cur.body != NULL ? 0 : -1;
@@ -351,6 +361,7 @@ void pf_theme_shutdown(void)
     DeleteObject(pf_theme_cur.mono);
     DeleteObject(pf_theme_cur.mono_small);
     DeleteObject(pf_theme_cur.mono_semi);
+    DeleteObject(pf_theme_cur.head_sm);
     DeleteObject(pf_theme_cur.connection_label);
     DeleteObject(pf_theme_cur.connection_input);
     DeleteObject(pf_theme_cur.connection_option);
@@ -417,7 +428,8 @@ void pf_ui_round(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border)
     } else {
         old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
     }
-    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius, radius);
+    /* GDI takes the corner ellipse's diameter, not its radius. */
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, radius * 2, radius * 2);
     SelectObject(dc, old_pen);
     SelectObject(dc, old_brush);
     DeleteObject(pen);
@@ -435,6 +447,23 @@ void pf_ui_panel(HDC dc, RECT rc)
     hi.right -= 1;
     hi.bottom = hi.top + pf_ui_px(2);
     pf_ui_fill(dc, &hi, pf_theme_cur.panel_hi);
+}
+
+void pf_ui_card(HDC dc, RECT rc, int raised)
+{
+    COLORREF fill = raised ? pf_theme_cur.panel_raised : pf_theme_cur.panel;
+    COLORREF border = raised ? pf_theme_cur.line_2 : pf_theme_cur.line;
+    RECT hi;
+    int inset = pf_theme_cur.radius_card + pf_ui_px(2);
+
+    pf_ui_round(dc, rc, pf_theme_cur.radius_card, fill, border);
+    hi = rc;
+    hi.left += inset;
+    hi.right -= inset;
+    hi.top += 1;
+    hi.bottom = hi.top + 1;
+    if (hi.right > hi.left)
+        pf_ui_fill(dc, &hi, pf_theme_cur.panel_hi);
 }
 
 void pf_ui_text(HDC dc, HFONT font, COLORREF color, const wchar_t *text,

@@ -268,7 +268,7 @@ BOOL CMfcShellApp::InitInstance()
     frame->UpdateWindow();
 
     pf_log_write(PF_LOG_INFO,
-                 "主窗口已启动，DPI=%u，默认尺寸 1120×740（超出工作区时收缩），最小尺寸 1000×660",
+                 "主窗口已启动，DPI=%u，默认尺寸 1200×740（超出工作区时收缩），最小尺寸 1000×660",
                  (unsigned)(dpi != 0 ? dpi : 96));
     return TRUE;
 }

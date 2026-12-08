@@ -23,7 +23,6 @@
 #define PF_UI_LOG_LINES 2000
 #define PF_UI_SPARK_POINTS 40
 #define PF_UI_TIMER_POLL 1
-#define PF_UI_SETTINGS_CLASS L"PortFwdSettingsWindow"
 #define PF_UI_RULE_CLASS L"PortFwdRuleDialog"
 #define PF_UI_TOAST_CLASS L"PortFwdToastWindow"
 #define PF_UI_MENU_CLASS L"PortFwdMenuWindow"
@@ -40,7 +39,7 @@ typedef enum {
     HIT_BROWSE,
     HIT_EYE,
     HIT_CONNECT,
-    HIT_SETTINGS,
+    HIT_PAGE_SETTINGS,
     HIT_SET_AUTOSTART,
     HIT_SET_MINIMIZE,
     HIT_SET_RECONNECT,
@@ -53,6 +52,7 @@ typedef enum {
     HIT_RULE_TAB_SOCKS,
     HIT_RULE_TAB_TERM,
     HIT_PAGE_SFTP,
+    HIT_PAGE_LOGS,
     HIT_PAGE_SOCKS_SERVER,
     HIT_SOCKS_EXIT_SSH,
     HIT_SOCKS_EXIT_DIRECT,
@@ -65,6 +65,7 @@ typedef enum {
     HIT_SOCKS_FIELD_PASS,
     HIT_SOCKS_FIELD_ALLOW,
     HIT_RULE_ADD,
+    HIT_RULE_ADD_EMPTY,
     HIT_RULE_TOGGLE,
     HIT_RULE_DELETE,
     HIT_HERO_START,
@@ -104,9 +105,9 @@ typedef struct {
     RECT stage;
     RECT page_tabs;
     RECT rail_card1;
-    RECT rail_card2;
-    RECT rail_settings;
     RECT rail_foot;
+    RECT rail_theme;
+    RECT session_details;
     RECT hero;
     RECT hero_id;
     RECT hero_stats;
@@ -204,11 +205,12 @@ static int g_auth = PF_AUTH_KEY;
 static int g_pass_visible;
 static pf_hit_id g_hover = HIT_NONE;
 static pf_hit_id g_pressed = HIT_NONE;
-static int g_settings_open;
-static HWND g_settings_window;
-static int g_settings_class;
-static pf_hit_id g_settings_hover = HIT_NONE;
-static pf_hit_id g_settings_pressed = HIT_NONE;
+/* Keyboard focus for buttons. Tab walks the connection fields and then the
+   buttons of the visible page. The ring is only drawn after the keyboard has
+   been used to move the focus, the way native controls show key cues. */
+static pf_hit_id g_kb_focus = HIT_NONE;
+static int g_kb_focus_index = -1;
+static int g_kb_cues;
 static int g_caret_on = 1;
 static unsigned g_tick;
 
@@ -219,7 +221,6 @@ static unsigned g_tick;
 enum {
     PF_PANE_RAIL = 0,
     PF_PANE_PAGE,
-    PF_PANE_CONSOLE,
     PF_PANE_STATUS,
     PF_PANE_COUNT
 };
@@ -231,6 +232,7 @@ static HWND g_panes[PF_PANE_COUNT];
 static RECT g_pane_rects[PF_PANE_COUNT];
 static pf_hit g_hits[PF_PANE_COUNT][PF_HITS_PER_PANE];
 static int g_hit_count[PF_PANE_COUNT];
+/* A separate hit map keeps popup coordinates out of the main-window panes. */
 static int g_hit_pane;
 
 /* P4 rule page state. g_rule_seq_seen is the snapshot sequence observed when
@@ -241,6 +243,8 @@ static int g_forward_dir; /* 0 = remote->local, 1 = local->remote */
 static int g_rule_edit_index = -1;
 static int g_rule_scroll;
 static int g_rule_visible;
+static RECT g_rule_scroll_track, g_rule_scroll_thumb;
+static int g_rule_scroll_drag, g_rule_scroll_grab;
 static int g_hover_index = -1;
 static int g_row_hover = -1; /* full rule index under the cursor, -1 none */
 static int g_click_index = -1;
@@ -268,6 +272,20 @@ static wchar_t g_socks_allow[512];
 static int g_socks_exit;   /* 0 SSH tunnel, 1 direct */
 static int g_socks_auth;   /* 0 none, 1 username/password */
 static int g_socks_enabled;
+static int g_socks_scroll;
+static int g_socks_scroll_max;
+static int g_socks_scroll_drag;
+static int g_socks_scroll_grab;
+static int g_socks_wheel_remainder;
+static RECT g_socks_scroll_view;
+static RECT g_socks_scroll_track, g_socks_scroll_thumb;
+static RECT g_socks_field_content[SOCKS_FIELD_ALLOW + 1];
+
+/* Read-only session details share the rail with the pinned theme picker. */
+static int g_session_scroll, g_session_scroll_max;
+static int g_session_scroll_drag, g_session_scroll_grab, g_session_focus;
+static int g_session_wheel_remainder;
+static RECT g_session_view, g_session_scroll_track, g_session_scroll_thumb;
 
 /* Rule dialog state. */
 static HWND g_rule_dialog;
@@ -362,7 +380,7 @@ void pf_ui_default_window_rect(UINT dpi, RECT *rc)
     work_area_for(NULL, &work);
     if (dpi == 0)
         dpi = 96;
-    width = MulDiv(1120, (int)dpi, 96);
+    width = MulDiv(1200, (int)dpi, 96);
     height = MulDiv(740, (int)dpi, 96);
     /* Small screens must still show the whole window; centring in the work
        area keeps the caption and status bar reachable. */
@@ -405,7 +423,7 @@ static HWND shell_window(void)
 static int create_panes(HWND parent)
 {
     static const wchar_t *const titles[PF_PANE_COUNT] = {
-        L"rail", L"page", L"console", L"status"};
+        L"rail", L"page", L"status"};
     WNDCLASSEXW wc;
     HINSTANCE instance = GetModuleHandleW(NULL);
 
@@ -460,54 +478,30 @@ static void sftp_panel_rect(RECT *rc)
     rc->bottom -= pf_ui_px(16);
 }
 
-/* The console pane exists only while a rule page is shown; the page pane then
-   takes the space down to the status bar. */
+/* Each column has its own paint and hit-test list. Native SFTP controls
+   occupy only the body below the right-hand tabs. */
 static void layout_panes(void)
 {
-    RECT page;
-    RECT console;
-    int with_console = g_rule_tab < 2;
-
+    RECT page = g_layout.stage;
+    HRGN region = NULL;
+    page.top = 0;
     move_pane(PF_PANE_RAIL, &g_layout.rail, 1);
-    rect_set(&page, g_layout.stage.left, g_layout.stage.top,
-             g_layout.stage.right,
-             with_console ? g_layout.console.top : g_layout.status.top);
     move_pane(PF_PANE_PAGE, &page, 1);
-    /* Full stage width: the console pane also paints the stage-coloured
-       margin around the log card. */
-    rect_set(&console, g_layout.stage.left, g_layout.console.top,
-             g_layout.stage.right, g_layout.status.top);
-    move_pane(PF_PANE_CONSOLE, &console, with_console);
     move_pane(PF_PANE_STATUS, &g_layout.status, 1);
-
-    /* Cut the SFTP panel area out of the page pane. The panel is a real child
-       control of the shell window, so the pane must not paint over it
-       regardless of the z-order. */
-    if (g_panes[PF_PANE_PAGE] != NULL) {
-        HRGN region = NULL;
-
-        if (g_rule_tab == 3) {
-            RECT hole;
-
-            sftp_panel_rect(&hole);
-            OffsetRect(&hole, -page.left, -page.top);
-            region = CreateRectRgn(0, 0, page.right - page.left,
-                                   page.bottom - page.top);
-            if (region != NULL) {
-                HRGN cut = CreateRectRgn(hole.left, hole.top, hole.right,
-                                         hole.bottom);
-
-                if (cut == NULL) {
-                    DeleteObject(region);
-                    region = NULL;
-                } else {
-                    CombineRgn(region, region, cut, RGN_DIFF);
-                    DeleteObject(cut);
-                }
-            }
-        }
-        SetWindowRgn(g_panes[PF_PANE_PAGE], region, TRUE);
+    if (g_rule_tab == 3) {
+        RECT hole;
+        sftp_panel_rect(&hole);
+        OffsetRect(&hole, -page.left, -page.top);
+        HRGN cut = CreateRectRgnIndirect(&hole);
+        region = CreateRectRgn(0, 0, page.right - page.left, page.bottom - page.top);
+        if (cut && region) CombineRgn(region, region, cut, RGN_DIFF);
+        if (cut) DeleteObject(cut);
     }
+    if (!SetWindowRgn(g_panes[PF_PANE_PAGE], region, TRUE) && region)
+        DeleteObject(region);
+    RECT area = g_layout.stage;
+    area.top = g_layout.page_tabs.bottom + pf_ui_px(12);
+    pf_ui_sftp_layout(g_window, area, g_rule_tab == 3);
 }
 
 /* Invalidates every pane that overlaps `rc` (main-window coordinates);
@@ -536,100 +530,63 @@ static void ui_invalidate(const RECT *rc)
 
 static void layout_window(void)
 {
-    int rail_w = pf_ui_px(340);
+    int rail_w;
     int status_h = pf_ui_px(24);
-    int rail_pad = pf_ui_px(14);
-    int stage_pad = pf_ui_px(16);
-    int gap = pf_ui_px(12);
+    int stage_pad = pf_ui_px(22);
+    int gap = pf_ui_px(14);
+    int topbar_h = pf_ui_px(48);
     int hero_h;
-    int console_h;
     int stage_left;
     int stage_right;
     int stage_top;
     int stage_bottom;
     int content_top;
     int content_bottom;
-    int rules_min = pf_ui_px(128);
-    int console_min = pf_ui_px(96);
-    int console_floor = pf_ui_px(42);
-    int actions_w = pf_ui_px(96);
+    int actions_w = pf_ui_px(104);
     int gap_x = pf_ui_px(14);
     int stats_w;
     int hero_inner;
     int hero_stacked;
 
     GetClientRect(g_window, &g_layout.client);
-    if (g_layout.client.right - g_layout.client.left < rail_w + pf_ui_px(380))
-        rail_w = (g_layout.client.right - g_layout.client.left) / 3;
+    rail_w = clamp_int(g_layout.client.right / 3, pf_ui_px(278), pf_ui_px(320));
 
     rect_set(&g_layout.status, 0, g_layout.client.bottom - status_h,
              g_layout.client.right, g_layout.client.bottom);
     rect_set(&g_layout.workspace, 0, 0, g_layout.client.right,
              g_layout.status.top);
+    rect_set(&g_layout.page_tabs, rail_w, 0, g_layout.client.right, topbar_h);
     rect_set(&g_layout.rail, 0, 0, rail_w, g_layout.workspace.bottom);
-    rect_set(&g_layout.stage, rail_w, 0, g_layout.client.right,
+    rect_set(&g_layout.stage, rail_w, topbar_h, g_layout.client.right,
              g_layout.workspace.bottom);
-
-    rect_set(&g_layout.rail_card1, rail_pad, rail_pad, rail_w - rail_pad,
-             rail_pad + pf_ui_px(268));
-    rect_set(&g_layout.rail_card2, rail_pad,
-             g_layout.rail_card1.bottom + pf_ui_px(12), rail_w - rail_pad,
-             g_layout.rail_card1.bottom + pf_ui_px(12) + pf_ui_px(176));
-    rect_set(&g_layout.rail_foot, rail_pad,
-             g_layout.rail.bottom - rail_pad - pf_ui_px(14), rail_w - rail_pad,
-             g_layout.rail.bottom - rail_pad);
-    rect_set(&g_layout.rail_settings, rail_pad,
-             g_layout.rail_foot.top - pf_ui_px(8) - pf_ui_px(32),
-             rail_w - rail_pad, g_layout.rail_foot.top - pf_ui_px(8));
-    /* Short windows (high DPI on a small screen): drop the session card when
-       it no longer fits above the settings button. */
-    if (g_layout.rail_card2.bottom + pf_ui_px(12) >
-        g_layout.rail_settings.top)
-        rect_set(&g_layout.rail_card2, rail_pad, g_layout.rail_card1.bottom,
-                 rail_w - rail_pad, g_layout.rail_card1.bottom);
 
     stage_left = g_layout.stage.left + stage_pad;
     stage_right = g_layout.stage.right - stage_pad;
-    stage_top = g_layout.stage.top + stage_pad;
-    rect_set(&g_layout.page_tabs, stage_left, stage_top, stage_right,
-             stage_top + pf_ui_px(34));
-    stage_top = g_layout.page_tabs.bottom + pf_ui_px(8);
+    stage_top = g_layout.page_tabs.bottom + stage_pad;
     stage_bottom = g_layout.stage.bottom - stage_pad;
-    console_h = clamp_int(g_layout.client.bottom * 27 / 100, pf_ui_px(140),
-                          pf_ui_px(240));
+    rect_set(&g_layout.rail_card1, pf_ui_px(10), pf_ui_px(12),
+             rail_w - pf_ui_px(10), pf_ui_px(282));
+    rect_set(&g_layout.rail_foot, pf_ui_px(22), pf_ui_px(286),
+             rail_w - pf_ui_px(16), pf_ui_px(316));
+
+    /* Theme picker pinned to the bottom-left corner of the rail. */
+    rect_set(&g_layout.rail_theme, pf_ui_px(22),
+             g_layout.rail.bottom - pf_ui_px(72), rail_w - pf_ui_px(16),
+             g_layout.rail.bottom - pf_ui_px(16));
+
+    rect_set(&g_layout.session_details, g_layout.rail_card1.left,
+             g_layout.rail_foot.bottom + pf_ui_px(8), g_layout.rail_card1.right,
+             g_layout.rail_theme.top - pf_ui_px(8));
 
     hero_inner = stage_right - stage_left - pf_ui_px(28);
     /* Below this width the single row cannot keep the endpoint line, the four
        stats and both buttons untruncated. */
     hero_stacked = hero_inner < pf_ui_px(740);
-    hero_h = pf_ui_px(hero_stacked ? 162 : 94);
+    hero_h = pf_ui_px(hero_stacked ? 184 : 148);
     g_layout.hero_stacked = hero_stacked;
 
-    /* Short windows: the console gives up its height first, down to its
-       header, so the rules card keeps its header, table header and footer
-       instead of the two cards overlapping. */
-    if (stage_bottom - stage_top <
-        hero_h + gap * 2 + rules_min + console_min) {
-        console_h = stage_bottom - stage_top - hero_h - gap * 2 - rules_min;
-        if (console_h < console_floor)
-            console_h = console_floor;
-    }
-
-    rect_set(&g_layout.hero, stage_left, stage_top, stage_right,
-             stage_top + hero_h);
-    rect_set(&g_layout.console, stage_left, stage_bottom - console_h,
-             stage_right, stage_bottom);
-    {
-        int rules_top = g_layout.hero.bottom + gap;
-        int rules_bottom = g_layout.console.top - gap;
-
-        if (rules_bottom - rules_top < rules_min)
-            rules_top = rules_bottom - rules_min;
-        if (rules_top < g_layout.hero.bottom + pf_ui_px(4))
-            rules_top = g_layout.hero.bottom + pf_ui_px(4);
-        rect_set(&g_layout.rules, stage_left, rules_top, stage_right,
-                 rules_bottom);
-    }
+    rect_set(&g_layout.hero, stage_left, stage_top, stage_right, stage_top + hero_h);
+    rect_set(&g_layout.rules, stage_left, g_layout.hero.bottom + gap, stage_right, stage_bottom);
 
     content_top = g_layout.hero.top + pf_ui_px(14);
     content_bottom = g_layout.hero.bottom - pf_ui_px(14);
@@ -649,9 +606,9 @@ static void layout_window(void)
                  g_layout.hero_actions.bottom);
         rect_set(&g_layout.hero_id, g_layout.hero.left + pf_ui_px(14),
                  content_top, g_layout.hero_actions.left - gap_x,
-                 content_top + pf_ui_px(66));
+                 content_top + pf_ui_px(86));
         rect_set(&g_layout.hero_stats, g_layout.hero.left + pf_ui_px(14),
-                 content_top + pf_ui_px(72), g_layout.hero.right - pf_ui_px(14),
+                 content_top + pf_ui_px(94), g_layout.hero.right - pf_ui_px(14),
                  content_bottom);
     } else {
         stats_w = hero_inner / 2;
@@ -672,8 +629,11 @@ static void layout_window(void)
                  content_top + pf_ui_px(65));
     }
 
-    if (g_rule_tab == 2 || g_rule_tab == 4)
+    if (g_rule_tab == 2 || g_rule_tab == 3 || g_rule_tab == 4 ||
+        g_rule_tab == 5 || g_rule_tab == 6)
         rect_set(&g_layout.rules, stage_left, stage_top, stage_right, stage_bottom);
+    if (g_rule_tab == 5)
+        g_layout.console = g_layout.rules;
     rect_set(&g_layout.rules_head, g_layout.rules.left, g_layout.rules.top,
              g_layout.rules.right, g_layout.rules.top + pf_ui_px(44));
     rect_set(&g_layout.rules_body, g_layout.rules.left, g_layout.rules_head.bottom,
@@ -682,16 +642,17 @@ static void layout_window(void)
              g_layout.rules.bottom - pf_ui_px(28), g_layout.rules.right,
              g_layout.rules.bottom);
     rect_set(&g_layout.rules_add,
-             g_layout.rules_head.right - pf_ui_px(13) - pf_ui_px(92),
-             g_layout.rules_head.top + pf_ui_px(10),
+             g_layout.rules_head.right - pf_ui_px(13) - pf_ui_px(104),
+             g_layout.rules_head.top + pf_ui_px(7),
              g_layout.rules_head.right - pf_ui_px(13),
-             g_layout.rules_head.top + pf_ui_px(36));
-
-    rect_set(&g_layout.console_head, g_layout.console.left, g_layout.console.top,
-             g_layout.console.right, g_layout.console.top + pf_ui_px(42));
-    rect_set(&g_layout.console_body, g_layout.console.left,
-             g_layout.console_head.bottom, g_layout.console.right,
-             g_layout.console.bottom);
+             g_layout.rules_head.top + pf_ui_px(37));
+    if (g_rule_tab != 5) SetRectEmpty(&g_layout.console);
+    g_layout.console_head = g_layout.console;
+    if (g_rule_tab == 5)
+        g_layout.console_head.bottom = g_layout.console.top +
+            pf_ui_px(g_layout.console.right - g_layout.console.left < pf_ui_px(520) ? 104 : 44);
+    g_layout.console_body = g_layout.console;
+    g_layout.console_body.top = g_layout.console_head.bottom;
 
     layout_panes();
 }
@@ -704,11 +665,12 @@ static void draw_card_header(HDC dc, RECT card, const wchar_t *title,
     RECT badge_rc;
 
     rect_set(&rc, card.left + pf_ui_px(12), card.top + pf_ui_px(12),
-             card.right - pf_ui_px(12), card.top + pf_ui_px(34));
+             card.right - pf_ui_px(12), card.top + pf_ui_px(40));
+    rect_set(&badge_rc, rc.right - pf_ui_px(badge_w), rc.top + pf_ui_px(2),
+             rc.right, rc.bottom - pf_ui_px(2));
+    rc.right = badge_rc.left - pf_ui_px(8);
     pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text, title, rc,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    rect_set(&badge_rc, rc.right - pf_ui_px(badge_w), rc.top + pf_ui_px(1),
-             rc.right, rc.top + pf_ui_px(21));
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     pf_ui_badge(dc, badge_rc, badge, kind);
 }
 
@@ -722,9 +684,11 @@ static void draw_field_label(HDC dc, int x, int y, int right,
     pf_ui_text(dc, pf_theme_cur.connection_label, pf_theme_cur.faint, label, rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     if (hint != NULL) {
-        pf_ui_text(dc, pf_theme_cur.mono_small, hint_color, hint, rc,
-                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
-                   DT_NOPREFIX);
+        rc.left += pf_ui_text_width(dc, pf_theme_cur.connection_label, label) + pf_ui_px(8);
+        if (rc.left < rc.right)
+            pf_ui_text(dc, pf_theme_cur.mono_small, hint_color, hint, rc,
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
+                       DT_NOPREFIX);
     }
 }
 
@@ -757,8 +721,17 @@ static void hit_add_row(pf_hit_id id, RECT rc, int index)
     g_hit_count[g_hit_pane]++;
 }
 
+static void hit_add_clipped(pf_hit_id id, RECT rc, const RECT *clip)
+{
+    RECT visible;
+    if (clip != NULL && IntersectRect(&visible, &rc, clip))
+        hit_add(id, visible);
+}
+
 static pf_hit_id hit_find_ex(int x, int y, int *index)
 {
+    POINT pt = {x, y};
+
     for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
         for (int i = g_hit_count[pane] - 1; i >= 0; i--) {
             if (x >= g_hits[pane][i].rc.left &&
@@ -779,6 +752,177 @@ static pf_hit_id hit_find_ex(int x, int y, int *index)
 static pf_hit_id hit_find(int x, int y)
 {
     return hit_find_ex(x, y, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* keyboard focus                                                     */
+/* ------------------------------------------------------------------ */
+
+enum { KB_MAX_STOPS = 96 };
+
+/* Every clickable control that takes part in the Tab order. Text inputs are
+   left out: they keep their own g_focus model. */
+static int kb_hit_is_stop(pf_hit_id id)
+{
+    switch (id) {
+    case HIT_AUTH_KEY:
+    case HIT_AUTH_PASS:
+    case HIT_BROWSE:
+    case HIT_EYE:
+    case HIT_CONNECT:
+    case HIT_SET_AUTOSTART:
+    case HIT_SET_MINIMIZE:
+    case HIT_SET_RECONNECT:
+    case HIT_SET_THEME0:
+    case HIT_SET_THEME1:
+    case HIT_SET_THEME2:
+    case HIT_PAGE_FORWARD:
+    case HIT_PAGE_SETTINGS:
+    case HIT_PAGE_SFTP:
+    case HIT_PAGE_LOGS:
+    case HIT_PAGE_SOCKS_SERVER:
+    case HIT_RULE_TAB_FORWARD:
+    case HIT_RULE_TAB_LOCAL:
+    case HIT_RULE_TAB_SOCKS:
+    case HIT_RULE_TAB_TERM:
+    case HIT_RULE_ADD:
+    case HIT_RULE_ADD_EMPTY:
+    case HIT_RULE_TOGGLE:
+    case HIT_RULE_DELETE:
+    case HIT_HERO_START:
+    case HIT_HERO_STOP:
+    case HIT_LOG_FILTER:
+    case HIT_LOG_AUTOSCROLL:
+    case HIT_LOG_CLEAR:
+    case HIT_LOG_COPY:
+    case HIT_TERM_CONNECTION:
+    case HIT_TERM_FONT:
+    case HIT_TERM_HIGHLIGHT:
+    case HIT_TERM_SCHEME:
+    case HIT_TERM_INIT_COLORS:
+    case HIT_SOCKS_EXIT_SSH:
+    case HIT_SOCKS_EXIT_DIRECT:
+    case HIT_SOCKS_AUTH:
+    case HIT_SOCKS_ENABLE:
+    case HIT_SOCKS_APPLY:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Collects the focusable hits in paint order. Controls that repeat one id
+   per row (rule actions, log filters) are told apart by their index. */
+static int kb_stops(pf_hit *out)
+{
+    int n = 0;
+
+    for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
+        for (int i = 0; i < g_hit_count[pane] && n < KB_MAX_STOPS; i++) {
+            int dup = 0;
+
+            if (!kb_hit_is_stop(g_hits[pane][i].id))
+                continue;
+            for (int k = 0; k < n; k++) {
+                if (out[k].id == g_hits[pane][i].id &&
+                    out[k].index == g_hits[pane][i].index) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup)
+                out[n++] = g_hits[pane][i];
+        }
+    }
+    return n;
+}
+
+static int kb_focus_locate(const pf_hit *stops, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (stops[i].id == g_kb_focus && stops[i].index == g_kb_focus_index)
+            return i;
+    }
+    return -1;
+}
+
+/* Moves the ring to the next (dir > 0) or previous button. Returns 0 when the
+   page currently offers no buttons at all. */
+static int kb_focus_step(int dir)
+{
+    pf_hit stops[KB_MAX_STOPS];
+    int n = kb_stops(stops);
+    int cur;
+
+    if (n == 0) {
+        g_kb_focus = HIT_NONE;
+        g_kb_focus_index = -1;
+        return 0;
+    }
+    cur = kb_focus_locate(stops, n);
+    if (cur < 0)
+        cur = dir > 0 ? n - 1 : 0;
+    cur = (cur + dir + n) % n;
+    g_kb_focus = stops[cur].id;
+    g_kb_focus_index = stops[cur].index;
+    g_kb_cues = 1;
+    return 1;
+}
+
+/* Focuses the first (dir > 0) or last button without looking at the current
+   one. Used when the Tab order enters the buttons from the fields. */
+static int kb_focus_enter(int dir)
+{
+    pf_hit stops[KB_MAX_STOPS];
+    int n = kb_stops(stops);
+    int pick;
+
+    if (n == 0) {
+        g_kb_focus = HIT_NONE;
+        g_kb_focus_index = -1;
+        return 0;
+    }
+    pick = dir > 0 ? 0 : n - 1;
+    g_kb_focus = stops[pick].id;
+    g_kb_focus_index = stops[pick].index;
+    g_kb_cues = 1;
+    return 1;
+}
+
+static int kb_focus_visible(void)
+{
+    return g_kb_cues && g_kb_focus != HIT_NONE && g_focus == FIELD_NONE &&
+           !g_terminal_focus && !g_session_focus &&
+           g_socks_focus == SOCKS_FIELD_NONE;
+}
+
+/* Finds the rect of the focused control inside one pane's fresh hit map. */
+static int kb_focus_rect(int pane, RECT *rc)
+{
+    for (int i = 0; i < g_hit_count[pane]; i++) {
+        if (g_hits[pane][i].id == g_kb_focus &&
+            g_hits[pane][i].index == g_kb_focus_index) {
+            *rc = g_hits[pane][i].rc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Repaints just the rect of one control, in whichever pane owns it, so moving
+   the ring never repaints the whole shell. */
+static void kb_invalidate_hit(pf_hit_id id, int index)
+{
+    if (id == HIT_NONE)
+        return;
+    for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
+        for (int i = 0; i < g_hit_count[pane]; i++) {
+            if (g_hits[pane][i].id == id && g_hits[pane][i].index == index) {
+                ui_invalidate(&g_hits[pane][i].rc);
+                return;
+            }
+        }
+    }
 }
 
 static int hit_is_field(pf_hit_id id)
@@ -1071,6 +1215,19 @@ static int socks_field_from_hit(pf_hit_id id)
 
 static void socks_focus_field(int field)
 {
+    /* Use the actual painted field geometry, including DPI rounding. */
+    int view_h = g_socks_scroll_view.bottom - g_socks_scroll_view.top;
+    if (field > SOCKS_FIELD_NONE && field <= SOCKS_FIELD_ALLOW && view_h > 0) {
+        RECT input = g_socks_field_content[field];
+        int top = input.top - pf_ui_px(20);
+        if (input.bottom > input.top) {
+            if (input.bottom > g_socks_scroll + view_h)
+                g_socks_scroll = input.bottom - view_h;
+            if (top < g_socks_scroll)
+                g_socks_scroll = top;
+            g_socks_scroll = clamp_int(g_socks_scroll, 0, g_socks_scroll_max);
+        }
+    }
     g_socks_focus = field;
     field_reset_blink();
     InvalidateRect(g_window, &g_layout.rules, FALSE);
@@ -1091,8 +1248,7 @@ static void socks_edit_char(wchar_t ch)
         return;
     text[length] = ch;
     text[length + 1] = L'\0';
-    field_reset_blink();
-    InvalidateRect(g_window, &g_layout.rules, FALSE);
+    socks_focus_field(g_socks_focus);
 }
 
 static void socks_edit_backspace(void)
@@ -1106,8 +1262,7 @@ static void socks_edit_backspace(void)
     if (length == 0)
         return;
     text[length - 1] = L'\0';
-    field_reset_blink();
-    InvalidateRect(g_window, &g_layout.rules, FALSE);
+    socks_focus_field(g_socks_focus);
 }
 
 static void socks_paste(void)
@@ -1136,8 +1291,7 @@ static void socks_paste(void)
         }
         text[length] = L'\0';
         GlobalUnlock(data);
-        field_reset_blink();
-        InvalidateRect(g_window, &g_layout.rules, FALSE);
+        socks_focus_field(g_socks_focus);
     }
     CloseClipboard();
 }
@@ -1148,8 +1302,8 @@ static void socks_focus_step(int step)
         SOCKS_FIELD_BIND, SOCKS_FIELD_PORT, SOCKS_FIELD_USER,
         SOCKS_FIELD_PASS, SOCKS_FIELD_ALLOW
     };
-    int index = 0;
     int count = (int)(sizeof(order) / sizeof(order[0]));
+    int index = step > 0 ? count - 1 : 0;
 
     for (int i = 0; i < count; i++) {
         if (order[i] == g_socks_focus) {
@@ -1157,7 +1311,10 @@ static void socks_focus_step(int step)
             break;
         }
     }
-    index = (index + step + count) % count;
+    do {
+        index = (index + step + count) % count;
+    } while (!g_socks_auth &&
+             (order[index] == SOCKS_FIELD_USER || order[index] == SOCKS_FIELD_PASS));
     socks_focus_field(order[index]);
 }
 
@@ -1588,7 +1745,8 @@ static void draw_field(HDC dc, RECT input, int field, const wchar_t *placeholder
         SelectObject(dc, pf_theme_cur.connection_input);
         IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
     }
-    if (g_focus == field && g_caret_on && GetFocus() == g_window) {
+    if (g_focus == field && g_caret_on &&
+        (GetFocus() == g_window)) {
         RECT bar;
         int caret_x = x + field_width(dc, shown, g_caret[field]);
         rect_set(&bar, caret_x, input.top + pf_ui_px(7),
@@ -1656,11 +1814,16 @@ static void ui_browse_key(void)
     InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
-static void ui_focus_next(void)
+/* Tab order: the connection fields, then the session details, then every
+   button on the visible page. dir < 0 walks backwards. */
+static void ui_focus_move(int dir)
 {
+    pf_hit_id old_stop = g_kb_focus;
+    int old_stop_index = g_kb_focus_index;
+    int had_field = g_focus != FIELD_NONE;
     int fields[3];
     int count = 0;
-    int next = 0;
+    int pos = -1;
 
     fields[count++] = FIELD_HOST;
     fields[count++] = FIELD_PORT;
@@ -1669,16 +1832,44 @@ static void ui_focus_next(void)
 
     for (int i = 0; i < count; i++) {
         if (fields[i] == g_focus)
-            next = (i + 1) % count;
+            pos = i;
     }
-    g_focus = fields[next];
-    field_caret_to_end(g_focus);
     if (g_terminal_focus) {
         g_terminal_focus = 0;
         g_term_cursor_on = 0;
-        InvalidateRect(g_window, &g_layout.rules_body, FALSE);
+        ui_invalidate(&g_layout.rules_body);
     }
-    InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
+    if (pos >= 0) {
+        g_session_focus = 0;
+        if (dir > 0 && pos == count - 1 && g_session_scroll_max > 0) {
+            g_focus = FIELD_NONE;
+            g_session_focus = 1;
+            ui_invalidate(&g_layout.rail);
+            return;
+        }
+        if (pos + dir >= 0 && pos + dir < count)
+            g_focus = fields[pos + dir];
+        else if (kb_focus_enter(dir))
+            g_focus = FIELD_NONE;
+        else
+            g_focus = fields[dir > 0 ? 0 : count - 1];
+    } else if (g_kb_focus != HIT_NONE) {
+        g_session_focus = 0;
+        if (!kb_focus_step(dir))
+            g_focus = fields[dir > 0 ? 0 : count - 1];
+    } else {
+        g_session_focus = 0;
+        g_focus = fields[dir > 0 ? 0 : count - 1];
+    }
+    if (g_focus != FIELD_NONE)
+        field_caret_to_end(g_focus);
+    /* Repaint only what changed: the old and new ring rects and, when the
+       focus enters or leaves a text field, the caret area. */
+    kb_invalidate_hit(old_stop, old_stop_index);
+    if (old_stop != g_kb_focus || old_stop_index != g_kb_focus_index)
+        kb_invalidate_hit(g_kb_focus, g_kb_focus_index);
+    if (had_field || g_focus != FIELD_NONE)
+        InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
 static void ui_edit_char(wchar_t ch)
@@ -1986,8 +2177,10 @@ static void ui_toggle_setting(pf_hit_id id)
         pf_theme_kind kind = (pf_theme_kind)((int)id - (int)HIT_SET_THEME0);
 
         g_snap.theme = (int)kind;
+        /* Every pane paints its own surface, so a palette swap must invalidate
+           them all instead of just the main window. */
         if (pf_theme_apply(kind) != 0)
-            InvalidateRect(g_window, NULL, FALSE);
+            ui_invalidate(NULL);
         break;
     }
     default:
@@ -1997,11 +2190,7 @@ static void ui_toggle_setting(pf_hit_id id)
 }
 
 /* ------------------------------------------------------------------ */
-/* P3 settings popup                                                  */
-/* The three toggles live in their own top-level window so the main   */
-/* window never has to overdraw them. It is owned by the main window, */
-/* cannot be activated and is hidden whenever the main window moves,  */
-/* resizes, loses focus or is clicked outside the settings button.    */
+/* Settings workspace page                                           */
 /* ------------------------------------------------------------------ */
 
 static void settings_row_rect(int index, RECT *rc)
@@ -2011,53 +2200,12 @@ static void settings_row_rect(int index, RECT *rc)
     int right;
     int y;
 
-    GetClientRect(g_settings_window, &client);
+    client = g_layout.rules;
+    client.right = min(client.right, client.left + pf_ui_px(660));
     x = client.left + pf_ui_px(12);
     right = client.right - pf_ui_px(12);
-    y = client.top + pf_ui_px(34) + pf_ui_px(38) * index;
-    rect_set(rc, x, y, right, y + pf_ui_px(38));
-}
-
-static void settings_theme_chip_rect(int index, RECT *rc)
-{
-    RECT row;
-    int width = pf_ui_px(52);
-    int gap = pf_ui_px(6);
-    int height = pf_ui_px(24);
-    int top;
-
-    settings_row_rect(3, &row);
-    top = row.top + (row.bottom - row.top - height) / 2;
-    rc->left = row.right - (2 - index) * (width + gap) - width;
-    rc->right = rc->left + width;
-    rc->top = top;
-    rc->bottom = top + height;
-}
-
-static pf_hit_id settings_hit_test(int x, int y)
-{
-    static const pf_hit_id ids[3] = {
-        HIT_SET_AUTOSTART, HIT_SET_MINIMIZE, HIT_SET_RECONNECT
-    };
-    static const pf_hit_id theme_ids[3] = {
-        HIT_SET_THEME0, HIT_SET_THEME1, HIT_SET_THEME2
-    };
-    RECT rc;
-    POINT pt;
-
-    pt.x = x;
-    pt.y = y;
-    for (unsigned i = 0; i < 3; i++) {
-        settings_row_rect((int)i, &rc);
-        if (PtInRect(&rc, pt))
-            return ids[i];
-    }
-    for (unsigned i = 0; i < 3; i++) {
-        settings_theme_chip_rect((int)i, &rc);
-        if (PtInRect(&rc, pt))
-            return theme_ids[i];
-    }
-    return HIT_NONE;
+    y = client.top + pf_ui_px(64) + pf_ui_px(54) * index;
+    rect_set(rc, x, y, right, y + pf_ui_px(54));
 }
 
 static void settings_draw(HDC dc)
@@ -2072,20 +2220,15 @@ static void settings_draw(HDC dc)
     static const pf_hit_id ids[3] = {
         HIT_SET_AUTOSTART, HIT_SET_MINIMIZE, HIT_SET_RECONNECT
     };
-    static const pf_hit_id theme_ids[3] = {
-        HIT_SET_THEME0, HIT_SET_THEME1, HIT_SET_THEME2
-    };
     int values[3];
-    int theme_hot;
-    pf_theme_kind cur;
 
-    GetClientRect(g_settings_window, &client);
-    pf_ui_round(dc, client, pf_ui_px(8), pf_theme_cur.panel_2,
-                pf_theme_cur.line_2);
+    client = g_layout.rules;
+    client.right = min(client.right, client.left + pf_ui_px(660));
+    pf_ui_card(dc, client, 0);
 
-    rect_set(&rc, client.left + pf_ui_px(12), client.top + pf_ui_px(8),
-             client.right - pf_ui_px(12), client.top + pf_ui_px(28));
-    pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text, L"设置", rc,
+    rect_set(&rc, client.left + pf_ui_px(12), client.top + pf_ui_px(16),
+             client.right - pf_ui_px(12), client.top + pf_ui_px(48));
+    pf_ui_text(dc, pf_theme_cur.display, pf_theme_cur.text, L"行为", rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     values[0] = g_snap.autostart;
@@ -2094,192 +2237,18 @@ static void settings_draw(HDC dc)
 
     for (unsigned i = 0; i < 3; i++) {
         settings_row_rect((int)i, &row);
+        hit_add(ids[i], row);
         rc = row;
         rc.right -= pf_ui_px(44);
         pf_ui_text(dc, pf_theme_cur.body_sm,
-                   g_settings_hover == ids[i] ? pf_theme_cur.text
+                   g_hover == ids[i] ? pf_theme_cur.text
                                               : pf_theme_cur.muted,
                    labels[i], rc,
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        rect_set(&sw, row.right - pf_ui_px(34), row.top + pf_ui_px(10),
-                 row.right, row.top + pf_ui_px(28));
-        pf_ui_switch(dc, sw, values[i], g_settings_hover == ids[i]);
+        rect_set(&sw, row.right - pf_ui_px(34), row.top + pf_ui_px(18),
+                 row.right, row.top + pf_ui_px(36));
+        pf_ui_switch(dc, sw, values[i], g_hover == ids[i]);
     }
-
-    theme_hot = g_settings_hover == HIT_SET_THEME0 ||
-                g_settings_hover == HIT_SET_THEME1 ||
-                g_settings_hover == HIT_SET_THEME2;
-    settings_row_rect(3, &row);
-    rc = row;
-    rc.right = row.left + pf_ui_px(80);
-    pf_ui_text(dc, pf_theme_cur.body_sm,
-               theme_hot ? pf_theme_cur.text : pf_theme_cur.muted, L"主题",
-               rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-
-    cur = pf_theme_kind_cur();
-    for (unsigned i = 0; i < 3; i++) {
-        settings_theme_chip_rect((int)i, &rc);
-        pf_ui_chip(dc, rc, pf_theme_label((pf_theme_kind)i),
-                   cur == (pf_theme_kind)i,
-                   g_settings_hover == theme_ids[i]);
-    }
-}
-
-static LRESULT CALLBACK settings_window_proc(HWND window, UINT message,
-                                             WPARAM wparam, LPARAM lparam)
-{
-    switch (message) {
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        RECT client;
-        pf_ui_buffer buffer;
-
-        BeginPaint(window, &ps);
-        GetClientRect(window, &client);
-        if (pf_ui_buffer_begin(ps.hdc, &client, pf_theme_cur.panel_2,
-                               &buffer)) {
-            settings_draw(buffer.dc);
-            pf_ui_buffer_end(&buffer, &client);
-        }
-        EndPaint(window, &ps);
-        return 0;
-    }
-    case WM_MOUSEMOVE: {
-        pf_hit_id id = settings_hit_test(GET_X_LPARAM(lparam),
-                                         GET_Y_LPARAM(lparam));
-        TRACKMOUSEEVENT track;
-
-        if (id != g_settings_hover) {
-            g_settings_hover = id;
-            InvalidateRect(window, NULL, FALSE);
-        }
-        track.cbSize = sizeof(track);
-        track.dwFlags = TME_LEAVE;
-        track.hwndTrack = window;
-        track.dwHoverTime = 0;
-        TrackMouseEvent(&track);
-        return 0;
-    }
-    case WM_MOUSELEAVE:
-        if (g_settings_hover != HIT_NONE) {
-            g_settings_hover = HIT_NONE;
-            InvalidateRect(window, NULL, FALSE);
-        }
-        return 0;
-    case WM_MOUSEACTIVATE:
-        /* A real click would otherwise move keyboard focus to this popup;
-           the owner's WM_KILLFOCUS handler then hides it mid-click. */
-        return MA_NOACTIVATE;
-    case WM_LBUTTONDOWN:
-        g_settings_pressed = settings_hit_test(GET_X_LPARAM(lparam),
-                                               GET_Y_LPARAM(lparam));
-        if (g_settings_pressed != HIT_NONE)
-            SetCapture(window);
-        InvalidateRect(window, NULL, FALSE);
-        return 0;
-    case WM_LBUTTONUP: {
-        pf_hit_id pressed = g_settings_pressed;
-        pf_hit_id id = settings_hit_test(GET_X_LPARAM(lparam),
-                                         GET_Y_LPARAM(lparam));
-
-        if (GetCapture() == window)
-            ReleaseCapture();
-        g_settings_pressed = HIT_NONE;
-        if (pressed != HIT_NONE && pressed == id) {
-            ui_toggle_setting(id);
-            InvalidateRect(window, NULL, FALSE);
-        }
-        return 0;
-    }
-    case WM_CAPTURECHANGED:
-        g_settings_pressed = HIT_NONE;
-        InvalidateRect(window, NULL, FALSE);
-        return 0;
-    case WM_DESTROY:
-        g_settings_window = NULL;
-        g_settings_open = 0;
-        g_settings_hover = HIT_NONE;
-        g_settings_pressed = HIT_NONE;
-        return 0;
-    default:
-        return DefWindowProcW(window, message, wparam, lparam);
-    }
-}
-
-static void settings_ensure_window(void)
-{
-    WNDCLASSEXW wc;
-    HMODULE instance;
-
-    if (g_settings_window != NULL)
-        return;
-    instance = GetModuleHandleW(NULL);
-    if (!g_settings_class) {
-        memset(&wc, 0, sizeof(wc));
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_DROPSHADOW;
-        wc.lpfnWndProc = settings_window_proc;
-        wc.hInstance = instance;
-        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.lpszClassName = PF_UI_SETTINGS_CLASS;
-        if (!RegisterClassExW(&wc))
-            return;
-        g_settings_class = 1;
-    }
-    g_settings_window = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, PF_UI_SETTINGS_CLASS, L"设置",
-        WS_POPUP, 0, 0, 0, 0, g_window, NULL, instance, NULL);
-}
-
-static void show_settings_popup(void)
-{
-    POINT origin;
-    RECT anchor;
-    int width;
-    int height;
-    HRGN rgn;
-
-    settings_ensure_window();
-    if (g_settings_window == NULL) {
-        pf_log_write(PF_LOG_WARN, "无法创建设置窗口");
-        return;
-    }
-
-    anchor.left = g_layout.rail_card2.left;
-    anchor.right = g_layout.rail_card2.right;
-    anchor.bottom = g_layout.rail_settings.top - pf_ui_px(8);
-    anchor.top = anchor.bottom - pf_ui_px(202);
-    width = anchor.right - anchor.left;
-    height = anchor.bottom - anchor.top;
-
-    origin.x = anchor.left;
-    origin.y = anchor.top;
-    ClientToScreen(g_window, &origin);
-
-    rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, pf_ui_px(16),
-                             pf_ui_px(16));
-    if (rgn != NULL && !SetWindowRgn(g_settings_window, rgn, TRUE))
-        DeleteObject(rgn);
-
-    g_settings_open = 1;
-    g_settings_hover = HIT_NONE;
-    g_settings_pressed = HIT_NONE;
-    SetWindowPos(g_settings_window, HWND_TOP, origin.x, origin.y, width,
-                 height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-}
-
-static void hide_settings_popup(void)
-{
-    if (!g_settings_open)
-        return;
-    g_settings_open = 0;
-    g_settings_hover = HIT_NONE;
-    g_settings_pressed = HIT_NONE;
-    if (g_settings_window != NULL)
-        ShowWindow(g_settings_window, SW_HIDE);
-    InvalidateRect(g_window, &g_layout.rail_settings, FALSE);
 }
 
 static int app_online(void)
@@ -2378,7 +2347,9 @@ static rule_view rule_view_calc(void)
     view.head.bottom = view.head.top + pf_ui_px(26);
     view.rows = view.content;
     view.rows.top = view.head.bottom;
-    view.row_h = pf_ui_px(44);
+    view.row_h = pf_ui_px(
+        g_layout.rules_body.right - g_layout.rules_body.left < pf_ui_px(580)
+            ? 60 : 44);
     view.visible = (view.rows.bottom - view.rows.top) / view.row_h;
     if (view.visible < 1)
         view.visible = 1;
@@ -2412,11 +2383,12 @@ static int rule_row_at(int y)
 
 static void rule_columns(RECT body, int socks, int *x)
 {
-    int status = pf_ui_px(92);
-    int mode = pf_ui_px(96);
-    int active = pf_ui_px(72);
-    int traffic = pf_ui_px(88);
-    int actions = pf_ui_px(90);
+    int status = pf_ui_px(90);
+    int mode = pf_ui_px(72);
+    int active = pf_ui_px(42);
+    int traffic = pf_ui_px(76);
+    int actions = pf_ui_px(
+        body.right - body.left < pf_ui_px(580) ? 56 : 104);
     int available = (body.right - body.left) - status - mode - active -
                     traffic - actions;
     int flex = available / (socks ? 1 : 2);
@@ -2911,8 +2883,8 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
         return;
     rc = client;
     InflateRect(&rc, -1, -1);
-    pf_ui_round(buffer.dc, rc, pf_theme_cur.radius_card, pf_theme_cur.bg_soft,
-                pf_theme_cur.line_hover);
+    pf_ui_round(buffer.dc, rc, pf_theme_cur.radius_card,
+                pf_theme_cur.panel_raised, pf_theme_cur.line_2);
 
     rect_set(&title, pf_ui_px(22), pf_ui_px(16), pf_ui_px(300),
              pf_ui_px(44));
@@ -3928,8 +3900,8 @@ static LRESULT CALLBACK close_window_proc(HWND window, UINT message,
                 PF_BUTTON_PRIMARY, PF_BUTTON_OUTLINE, PF_BUTTON_GHOST};
 
             InflateRect(&rc, -1, -1);
-            pf_ui_round(buffer.dc, rc, pf_ui_px(12), pf_theme_cur.panel,
-                        pf_theme_cur.line);
+            pf_ui_round(buffer.dc, rc, pf_ui_px(12),
+                        pf_theme_cur.panel_raised, pf_theme_cur.line_2);
 
             rect_set(&text, pf_ui_px(22), pf_ui_px(18), client.right - pf_ui_px(22),
                      pf_ui_px(46));
@@ -4094,11 +4066,20 @@ static void ui_click_release(pf_hit_id id)
     case HIT_CONNECT:
         ui_primary_action();
         break;
-    case HIT_SETTINGS:
-        if (g_settings_open)
-            hide_settings_popup();
-        else
-            show_settings_popup();
+    case HIT_PAGE_SETTINGS:
+        g_rule_tab = 6;
+        g_terminal_focus = 0;
+        g_focus = FIELD_NONE;
+        g_socks_focus = SOCKS_FIELD_NONE;
+        layout_window();
+        break;
+    case HIT_SET_AUTOSTART:
+    case HIT_SET_MINIMIZE:
+    case HIT_SET_RECONNECT:
+    case HIT_SET_THEME0:
+    case HIT_SET_THEME1:
+    case HIT_SET_THEME2:
+        ui_toggle_setting(id);
         break;
     case HIT_TERM_CONNECTION:
         ui_terminal_primary_action();
@@ -4151,6 +4132,7 @@ static void ui_click_release(pf_hit_id id)
         terminal_schedule_resize();
         break;
     case HIT_RULE_ADD:
+    case HIT_RULE_ADD_EMPTY:
         ui_rule_dialog_open(-1);
         break;
     case HIT_RULE_TOGGLE:
@@ -4198,6 +4180,11 @@ static void ui_click_release(pf_hit_id id)
         else
             pf_log_write(PF_LOG_WARN, "没有可复制的日志");
         break;
+    case HIT_PAGE_LOGS:
+        g_rule_tab = 5;
+        g_terminal_focus = 0;
+        layout_window();
+        break;
     case HIT_PAGE_SOCKS_SERVER:
         g_rule_tab = 4;
         g_terminal_focus = 0;
@@ -4213,8 +4200,10 @@ static void ui_click_release(pf_hit_id id)
         break;
     case HIT_SOCKS_AUTH:
         g_socks_auth = !g_socks_auth;
-        if (g_socks_auth && g_socks_focus == SOCKS_FIELD_NONE)
-            g_socks_focus = SOCKS_FIELD_USER;
+        if (g_socks_auth)
+            socks_focus_field(SOCKS_FIELD_USER);
+        else if (g_socks_focus == SOCKS_FIELD_USER || g_socks_focus == SOCKS_FIELD_PASS)
+            socks_focus_field(SOCKS_FIELD_NONE);
         break;
     case HIT_SOCKS_ENABLE:
         g_socks_enabled = !g_socks_enabled;
@@ -4233,6 +4222,7 @@ static int hit_in_rules(pf_hit_id id)
     return id == HIT_RULE_TAB_FORWARD || id == HIT_RULE_TAB_LOCAL ||
            id == HIT_RULE_TAB_SOCKS ||
            id == HIT_RULE_TAB_TERM || id == HIT_RULE_ADD ||
+           id == HIT_RULE_ADD_EMPTY ||
            id == HIT_RULE_TOGGLE || id == HIT_RULE_DELETE ||
            id == HIT_TERM_CMD || id == HIT_TERM_CONNECTION ||
            id == HIT_TERM_FONT || id == HIT_TERM_HIGHLIGHT ||
@@ -4242,7 +4232,8 @@ static int hit_in_rules(pf_hit_id id)
            id == HIT_SOCKS_ENABLE || id == HIT_SOCKS_APPLY ||
            id == HIT_SOCKS_FIELD_BIND || id == HIT_SOCKS_FIELD_PORT ||
            id == HIT_SOCKS_FIELD_USER || id == HIT_SOCKS_FIELD_PASS ||
-           id == HIT_SOCKS_FIELD_ALLOW;
+           id == HIT_SOCKS_FIELD_ALLOW ||
+           (id >= HIT_SET_AUTOSTART && id <= HIT_SET_THEME2);
 }
 
 static int hit_in_console(pf_hit_id id)
@@ -4259,10 +4250,9 @@ static void hover_invalidate(pf_hit_id id)
     if (id == HIT_NONE)
         return;
     if (id == HIT_PAGE_FORWARD || id == HIT_RULE_TAB_TERM ||
-        id == HIT_PAGE_SFTP || id == HIT_PAGE_SOCKS_SERVER)
+             id == HIT_PAGE_SFTP || id == HIT_PAGE_LOGS ||
+             id == HIT_PAGE_SOCKS_SERVER || id == HIT_PAGE_SETTINGS)
         InvalidateRect(g_window, &g_layout.page_tabs, FALSE);
-    else if (id == HIT_SETTINGS)
-        InvalidateRect(g_window, &g_layout.rail_settings, FALSE);
     else if (id == HIT_HERO_START || id == HIT_HERO_STOP)
         InvalidateRect(g_window, &g_layout.hero, FALSE);
     else if (hit_in_rules(id))
@@ -4272,6 +4262,15 @@ static void hover_invalidate(pf_hit_id id)
     else if (hit_is_field(id) || id == HIT_AUTH_KEY || id == HIT_AUTH_PASS ||
              id == HIT_BROWSE || id == HIT_EYE || id == HIT_CONNECT)
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
+}
+
+/* Runs the focused button through the same path as a mouse click. */
+static void ui_kb_activate(void)
+{
+    if (!kb_focus_visible())
+        return;
+    g_click_index = g_kb_focus_index;
+    ui_click_release(g_kb_focus);
 }
 
 static void ui_terminal_scroll_to(int offset)
@@ -4294,11 +4293,88 @@ static void ui_mouse_down(int x, int y)
     SetFocus(g_window);
     id = hit_find_ex(x, y, &g_click_index);
 
+    /* The clicked control keeps the keyboard focus, but the ring only shows
+       once Tab has been used, the way native buttons behave. */
+    if (g_kb_cues) {
+        g_kb_cues = 0;
+        kb_invalidate_hit(g_kb_focus, g_kb_focus_index);
+    }
+    if (kb_hit_is_stop(id)) {
+        g_kb_focus = id;
+        g_kb_focus_index = g_click_index;
+    } else {
+        g_kb_focus = HIT_NONE;
+        g_kb_focus_index = -1;
+    }
+
     if (g_menu_window != NULL)
         menu_hide();
-    if (g_settings_open) {
-        hide_settings_popup();
+
+    g_session_focus = PtInRect(&g_session_view, (POINT){x, y}) ||
+                      PtInRect(&g_session_scroll_track, (POINT){x, y});
+    ui_invalidate(&g_layout.session_details);
+    if (g_session_focus) {
+        g_focus = FIELD_NONE;
+        g_socks_focus = SOCKS_FIELD_NONE;
+        g_terminal_focus = 0;
         g_pressed = HIT_NONE;
+        ui_invalidate(&g_layout.rail_card1);
+        if (g_session_scroll_max > 0 &&
+            PtInRect(&g_session_scroll_track, (POINT){x, y})) {
+            if (PtInRect(&g_session_scroll_thumb, (POINT){x, y})) {
+                g_session_scroll_drag = 1;
+                g_session_scroll_grab = y - g_session_scroll_thumb.top;
+                SetCapture(g_window);
+            } else {
+                int page = max(pf_ui_px(16),
+                               g_session_view.bottom - g_session_view.top - pf_ui_px(16));
+                g_session_scroll += y < g_session_scroll_thumb.top ? -page : page;
+                g_session_scroll = clamp_int(g_session_scroll, 0, g_session_scroll_max);
+            }
+        }
+        return;
+    }
+
+    if (g_rule_tab < 2 &&
+        PtInRect(&g_rule_scroll_track, (POINT){x, y})) {
+        int count = rule_filtered_count();
+        int maximum = count - g_rule_visible;
+        int track_h = g_rule_scroll_track.bottom - g_rule_scroll_track.top;
+        int thumb_h = g_rule_scroll_thumb.bottom - g_rule_scroll_thumb.top;
+        g_focus = FIELD_NONE;
+        g_socks_focus = SOCKS_FIELD_NONE;
+        if (maximum <= 0 || track_h <= thumb_h)
+            return;
+        if (PtInRect(&g_rule_scroll_thumb, (POINT){x, y})) {
+            g_rule_scroll_drag = 1;
+            g_rule_scroll_grab = y - g_rule_scroll_thumb.top;
+            SetCapture(g_window);
+        } else {
+            int page = g_rule_visible > 1 ? g_rule_visible - 1 : 1;
+            g_rule_scroll += y < g_rule_scroll_thumb.top ? -page : page;
+            g_rule_scroll = clamp_int(g_rule_scroll, 0, maximum);
+            InvalidateRect(g_window, &g_layout.rules_body, FALSE);
+        }
+        return;
+    }
+    if (g_rule_tab == 4 && g_socks_scroll_max > 0 &&
+        PtInRect(&g_socks_scroll_track, (POINT){x, y})) {
+        int track_h = g_socks_scroll_track.bottom - g_socks_scroll_track.top;
+        int thumb_h = g_socks_scroll_thumb.bottom - g_socks_scroll_thumb.top;
+        g_focus = FIELD_NONE;
+        g_socks_focus = SOCKS_FIELD_NONE;
+        if (track_h <= thumb_h)
+            return;
+        if (PtInRect(&g_socks_scroll_thumb, (POINT){x, y})) {
+            g_socks_scroll_drag = 1;
+            g_socks_scroll_grab = y - g_socks_scroll_thumb.top;
+            SetCapture(g_window);
+        } else {
+            int page = g_socks_scroll_view.bottom - g_socks_scroll_view.top;
+            g_socks_scroll += y < g_socks_scroll_thumb.top ? -page : page;
+            g_socks_scroll = clamp_int(g_socks_scroll, 0, g_socks_scroll_max);
+            InvalidateRect(g_window, &g_layout.rules, FALSE);
+        }
         return;
     }
 
@@ -4318,7 +4394,8 @@ static void ui_mouse_down(int x, int y)
         g_socks_focus = SOCKS_FIELD_NONE;
     }
 
-    if (g_rule_tab == 2 && PtInRect(&g_term_scroll_track, (POINT){x,y})) {
+    if (g_rule_tab == 2 &&
+        PtInRect(&g_term_scroll_track, (POINT){x,y})) {
         int maximum = g_terminal ? pf_terminal_scrollback_count(g_terminal) : 0;
         pf_terminal_info info;
         g_terminal_focus = 1;
@@ -4386,6 +4463,10 @@ static void ui_mouse_up(int x, int y)
     pf_hit_id id = hit_find(x, y);
 
     g_term_scroll_drag = 0;
+    g_rule_scroll_drag = 0;
+    g_socks_scroll_drag = 0;
+    g_session_scroll_drag = 0;
+    ui_invalidate(&g_layout.session_details);
     g_field_drag = FIELD_NONE;
     if (g_term_selecting) {
         ui_terminal_selection_point(x, y, &g_term_end_row, &g_term_end_col);
@@ -4411,8 +4492,8 @@ static void ui_poll(void)
     char previous_detail[512];
     unsigned previous_seq;
     int previous_rows;
-    int details_changed;
     int hero_changed;
+    int details_changed;
     int socks_changed;
 
     ui_ensure_loaded();
@@ -4429,9 +4510,8 @@ static void ui_poll(void)
     details_changed = previous != next.state ||
         strcmp(g_snap.hostkey_fp, next.hostkey_fp) != 0 ||
         strcmp(g_snap.auth, next.auth) != 0 ||
-        strcmp(g_snap.kex, next.kex) != 0 ||
         strcmp(g_snap.cipher, next.cipher) != 0 ||
-        strcmp(g_snap.mac, next.mac) != 0;
+        strcmp(g_snap.kex, next.kex) != 0;
     hero_changed = previous != next.state ||
         strcmp(previous_detail, next.detail) != 0 ||
         g_snap.rule_bound != next.rule_bound ||
@@ -4597,11 +4677,150 @@ static void ui_poll(void)
     }
     if (hero_changed || (g_tick % 10 == 1 && app_online()))
         InvalidateRect(g_window, &g_layout.hero, FALSE);
+    if (previous != g_snap.state)
+        ui_invalidate(&g_layout.rail_card1);
     if (details_changed)
-        InvalidateRect(g_window, &g_layout.rail_card2, FALSE);
+        ui_invalidate(&g_layout.session_details);
 }
 
-static void draw_rail(HDC dc)
+/* Measure and paint with the same glyph wrapping. Content height must not
+   depend on the viewport, otherwise a short rail silently loses the suffix. */
+static int session_value_layout(HDC dc, wchar_t *text, RECT bounds, int paint)
+{
+    int offset = 0, length = (int)wcslen(text);
+    int y = bounds.top, line_h = pf_ui_px(16);
+    HGDIOBJ old = SelectObject(dc, pf_theme_cur.mono_small);
+    while (offset < length && bounds.right > bounds.left) {
+        SIZE size;
+        int fit = 0;
+        RECT line = {bounds.left, y, bounds.right, y + line_h};
+        if (!GetTextExtentExPointW(dc, text + offset, length - offset,
+                                   bounds.right - bounds.left, &fit, NULL, &size) || fit < 1)
+            break;
+        /* Never split a UTF-16 surrogate pair at a line boundary. */
+        if (fit < length - offset && text[offset + fit - 1] >= 0xD800 &&
+            text[offset + fit - 1] <= 0xDBFF) {
+            if (fit == 1) fit++;
+            else fit--;
+        }
+        if (paint) {
+            wchar_t saved = text[offset + fit];
+            text[offset + fit] = L'\0';
+            pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.text,
+                       text + offset, line,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            text[offset + fit] = saved;
+        }
+        offset += fit;
+        y += line_h;
+    }
+    SelectObject(dc, old);
+    return y;
+}
+
+static int session_details_layout(HDC dc, RECT body, int paint)
+{
+    const wchar_t *labels[] = {L"认证方式", L"加密算法", L"密钥交换", L"保活间隔"};
+    const char *values[] = {g_snap.auth, g_snap.cipher, g_snap.kex, "15 s (default)"};
+    int y = body.top, row_h = pf_ui_px(26);
+    UINT flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    wchar_t text[160];
+    RECT row, value;
+
+    for (int i = 0; i < 4; ++i) {
+        rect_set(&row, body.left, y, body.left + pf_ui_px(70), y + row_h);
+        rect_set(&value, row.right, y + pf_ui_px(5), body.right, body.bottom);
+        if (paint)
+            pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted, labels[i], row, flags);
+        if (!values[i][0] || pf_utf8_to_wide(values[i], text, 160) != 0)
+            wcscpy(text, L"—");
+        int bottom = session_value_layout(dc, text, value, paint);
+        y = max(row.bottom, bottom + pf_ui_px(5));
+    }
+    rect_set(&row, body.left, y, body.right, y + row_h);
+    if (paint)
+        pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted, L"主机密钥指纹", row, flags);
+    if (!g_snap.hostkey_fp[0] || pf_utf8_to_wide(g_snap.hostkey_fp, text, 160) != 0)
+        wcscpy(text, L"—");
+    rect_set(&value, body.left, row.bottom, body.right, body.bottom);
+    return session_value_layout(dc, text, value, paint) - body.top;
+}
+
+static void draw_session_details(HDC dc)
+{
+    RECT card = g_layout.session_details;
+    RECT body, content;
+    int online = g_snap.state == PF_APP_ONLINE;
+    int saved, height, content_h, thumb_h, travel;
+
+    g_session_scroll_max = 0;
+    SetRectEmpty(&g_session_view);
+    SetRectEmpty(&g_session_scroll_track);
+    SetRectEmpty(&g_session_scroll_thumb);
+    if (card.bottom - card.top < pf_ui_px(42)) return;
+    if (!online)
+        card.bottom = min(card.bottom, card.top + pf_ui_px(90));
+    pf_ui_card(dc, card, 0);
+    draw_card_header(dc, card, L"会话详情", L"只读", PF_BADGE_GHOST, 60);
+    rect_set(&body, card.left + pf_ui_px(12), card.top + pf_ui_px(43),
+             card.right - pf_ui_px(24), card.bottom - pf_ui_px(10));
+    if (!online) {
+        g_session_scroll = 0;
+        g_session_focus = 0;
+        body.right = card.right - pf_ui_px(12);
+        pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted,
+                   L"SSH 连接建立后显示会话详情", body,
+                   DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+        return;
+    }
+    height = body.bottom - body.top;
+    if (height <= 0 || body.right <= body.left) return;
+    g_session_view = body;
+    content_h = session_details_layout(dc, body, 0);
+    g_session_scroll_max = max(0, content_h - height);
+    g_session_scroll = clamp_int(g_session_scroll, 0, g_session_scroll_max);
+    saved = SaveDC(dc);
+    if (saved == 0) return;
+    IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
+    content = body;
+    OffsetRect(&content, 0, -g_session_scroll);
+    session_details_layout(dc, content, 1);
+    RestoreDC(dc, saved);
+    if (g_session_scroll_max > 0) {
+        rect_set(&g_session_scroll_track, card.right - pf_ui_px(16), body.top,
+                 card.right - pf_ui_px(8), body.bottom);
+        thumb_h = min(height, max(pf_ui_px(24),
+                                  (int)((long long)height * height / content_h)));
+        travel = height - thumb_h;
+        g_session_scroll_thumb = g_session_scroll_track;
+        g_session_scroll_thumb.top += (int)((long long)travel *
+                                            g_session_scroll / g_session_scroll_max);
+        g_session_scroll_thumb.bottom = g_session_scroll_thumb.top + thumb_h;
+        pf_ui_round(dc, g_session_scroll_track, pf_ui_px(3),
+                    pf_theme_cur.panel_2, PF_COLOR_NONE);
+        pf_ui_round(dc, g_session_scroll_thumb, pf_ui_px(3),
+                    g_session_scroll_drag ? pf_theme_cur.lime : pf_theme_cur.muted,
+                    PF_COLOR_NONE);
+    }
+    if (g_session_focus && GetFocus() == g_window)
+        pf_ui_round(dc, card, pf_theme_cur.radius_card, PF_COLOR_NONE, pf_theme_cur.lime);
+}
+
+/* Cells of the rail theme picker. Mirrors the inner geometry of
+   pf_ui_segment() so hit testing lands exactly on the chips. */
+static void rail_theme_cell_rect(const RECT *seg, int index, RECT *rc)
+{
+    int inset = pf_ui_px(3);
+    int gap = pf_ui_px(2);
+    int width = ((seg->right - seg->left) - 2 * inset - 2 * gap) / 3;
+
+    rc->left = seg->left + inset + index * (width + gap);
+    rc->right = index == 2 ? seg->right - inset : rc->left + width;
+    rc->top = seg->top + inset;
+    rc->bottom = seg->bottom - inset;
+}
+
+static void draw_connection_page(HDC dc)
 {
     RECT card = g_layout.rail_card1;
     RECT rc;
@@ -4617,9 +4836,9 @@ static void draw_rail(HDC dc)
 
     ui_ensure_loaded();
 
-    pf_ui_panel(dc, card);
+    pf_ui_card(dc, card, 0);
     draw_card_header(dc, card, L"连接配置", state_badge_text(g_snap.state),
-                     state_badge_kind(g_snap.state), 62);
+                     state_badge_kind(g_snap.state), 90);
 
     y = card.top + pf_ui_px(44);
     draw_field_label(dc, x, y, right - port_w - pf_ui_px(8), L"服务器地址",
@@ -4704,87 +4923,9 @@ static void draw_rail(HDC dc)
                      enabled ? control_part(HIT_CONNECT) : PF_PART_DISABLED);
     }
 
-    if (g_layout.rail_card2.bottom > g_layout.rail_card2.top) {
-        card = g_layout.rail_card2;
-        pf_ui_panel(dc, card);
-        draw_card_header(dc, card, L"会话详情", L"只读", PF_BADGE_GHOST, 50);
-
-        rect_set(&rc, card.left + pf_ui_px(12), card.top + pf_ui_px(44),
-                 card.right - pf_ui_px(12), card.top + pf_ui_px(70));
-        pf_ui_round(dc, rc, pf_ui_px(5), pf_theme_cur.bg_input,
-                    pf_theme_cur.line);
-        {
-            RECT dot;
-            RECT text = rc;
-            wchar_t trust[160];
-
-            if (g_snap.state == PF_APP_ONLINE && g_snap.hostkey_fp[0] != '\0')
-                _snwprintf(trust, 160, L"%hs", g_snap.hostkey_fp);
-            else
-                _snwprintf(trust, 160, L"等待建立会话后校验主机密钥");
-            trust[159] = L'\0';
-            rect_set(&dot, rc.left + pf_ui_px(8),
-                     (rc.top + rc.bottom) / 2 - pf_ui_px(2), 0, 0);
-            dot.right = dot.left + pf_ui_px(5);
-            dot.bottom = dot.top + pf_ui_px(5);
-            pf_ui_fill(dc, &dot, g_snap.state == PF_APP_ONLINE
-                                     ? pf_theme_cur.green
-                                     : pf_theme_cur.faint);
-            text.left += pf_ui_px(18);
-            text.right -= pf_ui_px(6);
-            pf_ui_text(dc, pf_theme_cur.mono_small,
-                       g_snap.state == PF_APP_ONLINE ? pf_theme_cur.muted
-                                                     : pf_theme_cur.faint,
-                       trust, text,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                           DT_END_ELLIPSIS | DT_NOPREFIX);
-        }
-
-        y = card.top + pf_ui_px(76);
-        {
-            static const wchar_t *const names[4] = {
-                L"认证方式", L"加密算法", L"密钥交换", L"Keepalive"
-            };
-            wchar_t values[4][64];
-
-            if (g_snap.auth[0] != '\0')
-                _snwprintf(values[0], 64, L"%hs", g_snap.auth);
-            else
-                _snwprintf(values[0], 64, L"%ls",
-                           g_auth == PF_AUTH_PASSWORD ? L"密码" : L"私钥");
-            if (g_snap.state == PF_APP_ONLINE && g_snap.cipher[0] != '\0')
-                _snwprintf(values[1], 64, L"%hs", g_snap.cipher);
-            else
-                _snwprintf(values[1], 64, L"—");
-            if (g_snap.state == PF_APP_ONLINE && g_snap.kex[0] != '\0')
-                _snwprintf(values[2], 64, L"%hs", g_snap.kex);
-            else
-                _snwprintf(values[2], 64, L"—");
-            _snwprintf(values[3], 64, L"15 s");
-
-            for (unsigned i = 0; i < 4; i++) {
-                rect_set(&rc, card.left + pf_ui_px(13),
-                         y + (int)i * pf_ui_px(22), card.right - pf_ui_px(13),
-                         y + (int)(i + 1) * pf_ui_px(22));
-                if (i > 0)
-                    pf_ui_line(dc, rc.left, rc.top, rc.right, rc.top,
-                               pf_theme_cur.line);
-                pf_ui_text(dc, pf_theme_cur.mono, pf_theme_cur.muted, names[i],
-                           rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
-                                   DT_NOPREFIX);
-                pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
-                           values[i], rc,
-                           DT_RIGHT | DT_VCENTER | DT_SINGLELINE |
-                               DT_END_ELLIPSIS | DT_NOPREFIX);
-            }
-        }
-    }
-
-    hit_add(HIT_SETTINGS, g_layout.rail_settings);
-    pf_ui_button(dc, g_layout.rail_settings, L"设置与托盘", PF_BUTTON_OUTLINE,
-                 control_part(HIT_SETTINGS));
+    /* Settings is a navigation item, not part of the connection form. */
     rc = g_layout.rail_foot;
-    pf_ui_text(dc, pf_theme_cur.mono_small,
+    pf_ui_text(dc, pf_theme_cur.body_sm,
                g_snap.legacy_migrated ? pf_theme_cur.amber
                                       : pf_theme_cur.faint,
                g_snap.legacy_migrated
@@ -4792,6 +4933,64 @@ static void draw_rail(HDC dc)
                    : L"配置自动保存 · cfg.ini",
                rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                        DT_NOPREFIX);
+
+    /* Theme picker pinned to the bottom-left corner of the rail. */
+    {
+        const wchar_t *labels[3];
+        RECT block = g_layout.rail_theme;
+        RECT caption;
+        RECT seg;
+        RECT cell;
+        int hot = -1;
+
+        for (int i = 0; i < 3; i++)
+            labels[i] = pf_theme_label((pf_theme_kind)i);
+        rect_set(&caption, block.left, block.top, block.right,
+                 block.top + pf_ui_px(16));
+        pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted, L"主题",
+                   caption,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        rect_set(&seg, block.left, block.top + pf_ui_px(20), block.right,
+                 block.bottom - pf_ui_px(4));
+        if (g_hover == HIT_SET_THEME0)
+            hot = 0;
+        else if (g_hover == HIT_SET_THEME1)
+            hot = 1;
+        else if (g_hover == HIT_SET_THEME2)
+            hot = 2;
+        pf_ui_segment(dc, seg, labels, 3, (unsigned)pf_theme_kind_cur(), hot);
+        for (int i = 0; i < 3; i++) {
+            rail_theme_cell_rect(&seg, i, &cell);
+            hit_add((pf_hit_id)((int)HIT_SET_THEME0 + i), cell);
+        }
+    }
+}
+
+static void draw_workspace_tabs(HDC dc)
+{
+    static const wchar_t *const labels[] = {
+        L"转发规则", L"终端", L"文件传输", L"运行日志", L"SOCKS5 服务", L"设置"
+    };
+    static const pf_hit_id ids[] = { HIT_PAGE_FORWARD, HIT_RULE_TAB_TERM,
+        HIT_PAGE_SFTP, HIT_PAGE_LOGS, HIT_PAGE_SOCKS_SERVER, HIT_PAGE_SETTINGS };
+    const int pages[] = { 0, 2, 3, 5, 4, 6 };
+    RECT bar = g_layout.page_tabs;
+    int inset = pf_ui_px(10);
+    int width = min(pf_ui_px(104), (bar.right - bar.left - 2 * inset) / 6);
+    pf_ui_line(dc, bar.left, bar.bottom - 1, bar.right, bar.bottom - 1, pf_theme_cur.line);
+    for (int i = 0; i < 6; ++i) {
+        int active = (g_rule_tab == 1 ? 0 : g_rule_tab) == pages[i];
+        RECT tab = {bar.left + inset + i * width, bar.top,
+                    bar.left + inset + (i + 1) * width, bar.bottom};
+        hit_add(ids[i], tab);
+        pf_ui_text(dc, active ? pf_theme_cur.body_semi : pf_theme_cur.body,
+                   active || g_hover == ids[i] ? pf_theme_cur.text : pf_theme_cur.muted,
+                   labels[i], tab, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (active) {
+            RECT mark = {tab.left + inset, tab.bottom - pf_ui_px(3), tab.right - inset, tab.bottom};
+            pf_ui_fill(dc, &mark, pf_theme_cur.lime);
+        }
+    }
 }
 
 static void ui_rate_text(unsigned bps, wchar_t *out, size_t cch)
@@ -4805,11 +5004,12 @@ static void ui_rate_text(unsigned bps, wchar_t *out, size_t cch)
     out[cch - 1] = L'\0';
 }
 
-/* 40 one-second samples, oldest first. Values are relative to the window peak
-   so an idle line stays flat at the baseline. */
+/* 40 one-second samples, oldest first. Values are relative to the window peak.
+   An all-zero window draws nothing: a flat baseline under the value reads as
+   an accidental underline. */
 static void draw_sparkline(HDC dc, RECT rc)
 {
-    unsigned peak = 1;
+    unsigned peak = 0;
     int x0 = rc.left;
     int y0 = rc.bottom - pf_ui_px(2);
     int step;
@@ -4820,6 +5020,8 @@ static void draw_sparkline(HDC dc, RECT rc)
         if (g_rate_spark[i] > peak)
             peak = g_rate_spark[i];
     }
+    if (peak == 0)
+        return;
     step = (rc.right - rc.left) / (PF_UI_SPARK_POINTS - 1);
     if (step < 1)
         step = 1;
@@ -4848,7 +5050,9 @@ static void draw_stat(HDC dc, RECT column, const wchar_t *label,
 
     rect_set(&label_rc, column.left + pf_ui_px(14), column.top + pf_ui_px(6),
              column.right - pf_ui_px(6), column.top + pf_ui_px(27));
-    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint, label, label_rc,
+    /* Chinese labels use the UI face: the mono face has no CJK glyphs and
+       falls back to a mismatched system font. */
+    pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted, label, label_rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     rect_set(&value_rc, column.left + pf_ui_px(14), column.top + pf_ui_px(28),
              column.right - pf_ui_px(6), column.top + pf_ui_px(52));
@@ -4876,7 +5080,7 @@ static void draw_hero(HDC dc)
     RECT spark;
     COLORREF dot = pf_theme_cur.dot_off;
 
-    pf_ui_panel(dc, g_layout.hero);
+    pf_ui_card(dc, g_layout.hero, 1);
 
     _snwprintf(endpoint, 320, L"%ls:%ls", g_host[0] != L'\0'
                                               ? g_host
@@ -4936,13 +5140,26 @@ static void draw_hero(HDC dc)
                DT_NOPREFIX);
     rect_set(&text, g_layout.hero_id.left + pf_ui_px(52),
              g_layout.hero_id.top + pf_ui_px(50), g_layout.hero_id.right,
-             g_layout.hero_id.top + pf_ui_px(66));
+             g_layout.hero_id.top + pf_ui_px(67));
     pf_ui_text(dc, pf_theme_cur.mono,
                g_snap.state == PF_APP_FATAL ? pf_theme_cur.red
                                             : pf_theme_cur.muted,
-               sub, text,
+               endpoint, text,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                DT_NOPREFIX);
+    rect_set(&text, g_layout.hero_id.left + pf_ui_px(52),
+             g_layout.hero_id.top + pf_ui_px(68), g_layout.hero_id.right,
+             g_layout.hero_id.top + pf_ui_px(84));
+    pf_ui_text(dc, pf_theme_cur.body_sm,
+               g_snap.state == PF_APP_FATAL ? pf_theme_cur.red
+                                            : pf_theme_cur.muted,
+               g_snap.state == PF_APP_ONLINE ? L"会话已认证"
+                   : g_snap.state == PF_APP_CONNECTING ? L"正在握手与认证"
+                   : g_snap.state == PF_APP_RETRYING ? L"连接中断，正在自动重连"
+                   : g_snap.state == PF_APP_STOPPING ? L"正在关闭 SSH 会话"
+                   : g_snap.state == PF_APP_FATAL ? sub : L"等待建立会话",
+               text, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                     DT_END_ELLIPSIS | DT_NOPREFIX);
 
     col_w = (g_layout.hero_stats.right - g_layout.hero_stats.left) / 4;
     if (g_layout.hero_stacked)
@@ -4993,10 +5210,10 @@ static void draw_hero(HDC dc)
             hit_add(HIT_HERO_START, g_layout.hero_start);
         if (can_stop)
             hit_add(HIT_HERO_STOP, g_layout.hero_stop);
-        pf_ui_button(dc, g_layout.hero_start, L"全部启动", PF_BUTTON_GHOST,
+        pf_ui_button(dc, g_layout.hero_start, L"全部启动", PF_BUTTON_PRIMARY,
                      can_start ? control_part(HIT_HERO_START)
                                : PF_PART_DISABLED);
-        pf_ui_button(dc, g_layout.hero_stop, L"全部停止", PF_BUTTON_GHOST,
+        pf_ui_button(dc, g_layout.hero_stop, L"全部停止", PF_BUTTON_SECONDARY,
                      can_stop ? control_part(HIT_HERO_STOP)
                               : PF_PART_DISABLED);
     }
@@ -5388,9 +5605,12 @@ static void draw_rules(HDC dc)
     int count;
     int online;
     int columns;
+    int compact_actions;
     wchar_t text[160];
 
-    pf_ui_panel(dc, g_layout.rules);
+    compact_actions = g_layout.rules_body.right - g_layout.rules_body.left <
+                      pf_ui_px(580);
+    pf_ui_card(dc, g_layout.rules, 0);
     pf_ui_line(dc, g_layout.rules_head.left, g_layout.rules_head.bottom - 1,
                g_layout.rules_head.right, g_layout.rules_head.bottom - 1,
                pf_theme_cur.line);
@@ -5429,7 +5649,7 @@ static void draw_rules(HDC dc)
     if (g_rule_tab != 2) {
         if (!g_rule_pending)
             hit_add(HIT_RULE_ADD, g_layout.rules_add);
-        pf_ui_button(dc, g_layout.rules_add, L"新建规则", PF_BUTTON_PRIMARY,
+        pf_ui_button(dc, g_layout.rules_add, L"添加规则", PF_BUTTON_PRIMARY,
                      g_rule_pending ? PF_PART_DISABLED
                                     : control_part(HIT_RULE_ADD));
     }
@@ -5522,6 +5742,8 @@ static void draw_rules(HDC dc)
     view = rule_view_calc();
     count = rule_filtered_count();
     online = app_online();
+    SetRectEmpty(&g_rule_scroll_track);
+    SetRectEmpty(&g_rule_scroll_thumb);
 
     if (g_rule_tab == 1) {
         note = view.note;
@@ -5548,19 +5770,24 @@ static void draw_rules(HDC dc)
         columns = g_rule_tab == 1 ? 6 : 7;
         for (int i = 0; i < columns; i++) {
             int numeric = g_rule_tab == 1 ? (i == 3 || i == 4) : (i == 4 || i == 5);
+            int right = numeric || i == columns - 1;
             const wchar_t *const *headers =
                 g_rule_tab == 1
                     ? headers_socks
                     : (forward_local_page() ? headers_local : headers_forward);
 
+            /* "操作" sits above right-aligned row buttons; in the compact
+               stacked layout the buttons hug the column start instead. */
+            if (i == columns - 1 && compact_actions)
+                right = 0;
             cell = view.head;
             cell.left = x[i];
             cell.right = x[i + 1];
             cell.left += pf_ui_px(4);
             cell.right -= pf_ui_px(4);
-            pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.table_head,
+            pf_ui_text(dc, pf_theme_cur.head_sm, pf_theme_cur.table_head,
                        headers[i], cell,
-                       (numeric ? DT_RIGHT : DT_LEFT) | DT_VCENTER |
+                       (right ? DT_RIGHT : DT_LEFT) | DT_VCENTER |
                            DT_SINGLELINE | DT_NOPREFIX);
         }
         pf_ui_line(dc, view.head.left, view.head.bottom, view.head.right,
@@ -5568,7 +5795,9 @@ static void draw_rules(HDC dc)
     }
 
     if (count == 0) {
-        if (g_rule_tab == 0)
+        if (g_rule_tab == 0) {
+            RECT add;
+
             pf_ui_empty(dc, empty_rc,
                         forward_local_page()
                             ? L"该分类下还没有本地转发规则"
@@ -5576,9 +5805,21 @@ static void draw_rules(HDC dc)
                         forward_local_page()
                             ? L"本机端口经 SSH 转发到远程目标"
                             : L"新建规则后，会话建立时自动启动");
-        else
+            /* A direct action under the hint, next to the one in the toolbar.
+               Skipped when the body is too short to hold it. */
+            add.left = (empty_rc.left + empty_rc.right) / 2 - pf_ui_px(44);
+            add.right = (empty_rc.left + empty_rc.right) / 2 + pf_ui_px(44);
+            add.top = (empty_rc.top + empty_rc.bottom) / 2 + pf_ui_px(34);
+            add.bottom = add.top + pf_ui_px(28);
+            if (!compact_empty && add.bottom < empty_rc.bottom - pf_ui_px(4)) {
+                hit_add(HIT_RULE_ADD_EMPTY, add);
+                pf_ui_button(dc, add, L"添加规则", PF_BUTTON_SECONDARY,
+                             control_part(HIT_RULE_ADD_EMPTY));
+            }
+        } else {
             pf_ui_empty(dc, empty_rc, L"该分类下还没有 SOCKS5 规则",
                         L"仅支持一条，创建后本机应用可直接使用代理");
+        }
     } else {
         for (int slot = 0; slot < view.visible; slot++) {
             int visible_index = slot + g_rule_scroll;
@@ -5687,13 +5928,22 @@ static void draw_rules(HDC dc)
                        text, cell,
                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-            rect_set(&del, x[g_rule_tab ? 5 : 6], row.top + pf_ui_px(11), 0, 0);
-            del.right = row.right - pf_ui_px(4);
-            del.left = del.right - pf_ui_px(40);
-            del.bottom = row.bottom - pf_ui_px(11);
-            toggle = del;
-            toggle.right = del.left - pf_ui_px(6);
-            toggle.left = toggle.right - pf_ui_px(42);
+            if (compact_actions) {
+                int action_left = x[g_rule_tab ? 5 : 6] + pf_ui_px(5);
+                int action_width = pf_ui_px(46);
+                rect_set(&toggle, action_left, row.top + pf_ui_px(4),
+                         action_left + action_width, row.top + pf_ui_px(26));
+                rect_set(&del, action_left, row.top + pf_ui_px(32),
+                         action_left + action_width, row.top + pf_ui_px(54));
+            } else {
+                rect_set(&del, x[g_rule_tab ? 5 : 6], row.top + pf_ui_px(9), 0, 0);
+                del.right = row.right - pf_ui_px(4);
+                del.left = del.right - pf_ui_px(44);
+                del.bottom = row.bottom - pf_ui_px(9);
+                toggle = del;
+                toggle.right = del.left - pf_ui_px(6);
+                toggle.left = toggle.right - pf_ui_px(46);
+            }
 
             if (!g_rule_pending)
                 hit_add_row(HIT_RULE_TOGGLE, toggle, full);
@@ -5713,21 +5963,27 @@ static void draw_rules(HDC dc)
             int max_scroll = count - view.visible;
             int track_h = view.rows.bottom - view.rows.top;
             int thumb_h = track_h * view.visible / count;
-            int thumb_top;
-            RECT track;
-            RECT thumb;
 
             if (thumb_h < pf_ui_px(22))
                 thumb_h = pf_ui_px(22);
-            rect_set(&track, view.rows.right - pf_ui_px(3), view.rows.top,
-                     view.rows.right - pf_ui_px(1), view.rows.bottom);
-            pf_ui_round(dc, track, 1, pf_theme_cur.line, PF_COLOR_NONE);
-            thumb_top = view.rows.top;
-            if (max_scroll > 0)
-                thumb_top += (track_h - thumb_h) * g_rule_scroll / max_scroll;
-            rect_set(&thumb, track.left, thumb_top, track.right,
-                     thumb_top + thumb_h);
-            pf_ui_round(dc, thumb, 1, pf_theme_cur.line_hover, PF_COLOR_NONE);
+            if (thumb_h > track_h)
+                thumb_h = track_h;
+            rect_set(&g_rule_scroll_track, view.rows.right + pf_ui_px(3),
+                     view.rows.top, view.rows.right + pf_ui_px(11),
+                     view.rows.bottom);
+            g_rule_scroll_thumb = g_rule_scroll_track;
+            g_rule_scroll_thumb.top += max_scroll > 0
+                ? (track_h - thumb_h) * g_rule_scroll / max_scroll : 0;
+            g_rule_scroll_thumb.bottom = g_rule_scroll_thumb.top + thumb_h;
+            pf_ui_round(dc, g_rule_scroll_track, pf_ui_px(3),
+                        pf_theme_cur.panel_2, PF_COLOR_NONE);
+            pf_ui_round(dc, g_rule_scroll_thumb, pf_ui_px(3),
+                        g_rule_scroll_drag ? pf_theme_cur.lime
+                                           : pf_theme_cur.muted,
+                        PF_COLOR_NONE);
+        } else {
+            SetRectEmpty(&g_rule_scroll_track);
+            SetRectEmpty(&g_rule_scroll_thumb);
         }
     }
 
@@ -5816,11 +6072,47 @@ static void draw_console(HDC dc)
         L"全部", L"连接", L"规则", L"错误"
     };
 
-    pf_ui_panel(dc, g_layout.console);
+    pf_ui_card(dc, g_layout.console, 0);
     pf_ui_line(dc, g_layout.console_head.left, g_layout.console_head.bottom - 1,
                g_layout.console_head.right, g_layout.console_head.bottom - 1,
                pf_theme_cur.line);
 
+    if (g_layout.console.right - g_layout.console.left < pf_ui_px(520)) {
+        int left = g_layout.console_head.left + pf_ui_px(12);
+        int top = g_layout.console_head.top;
+        title = g_layout.console_head;
+        title.left = left;
+        title.bottom = top + pf_ui_px(34);
+        pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text,
+                   L"诊断日志", title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        x = left;
+        for (unsigned i = 0; i < 4; ++i) {
+            rect_set(&chip, x, top + pf_ui_px(36), x + pf_ui_px(48),
+                     top + pf_ui_px(60));
+            hit_add_row(HIT_LOG_FILTER, chip, (int)i);
+            pf_ui_chip(dc, chip, filters[i], g_log_filter == (int)i,
+                       g_hover == HIT_LOG_FILTER && g_hover_index == (int)i);
+            x += pf_ui_px(52);
+        }
+        rect_set(&toggle, left, top + pf_ui_px(75), left + pf_ui_px(30),
+                 top + pf_ui_px(93));
+        hit_add(HIT_LOG_AUTOSCROLL, toggle);
+        pf_ui_switch(dc, toggle, g_log_autoscroll, g_hover == HIT_LOG_AUTOSCROLL);
+        rect_set(&rc, toggle.right + pf_ui_px(6), top + pf_ui_px(70),
+                 toggle.right + pf_ui_px(72), top + pf_ui_px(98));
+        pf_ui_text(dc, pf_theme_cur.body_sm, pf_theme_cur.muted,
+                   g_log_autoscroll ? L"自动滚动" : L"已暂停", rc,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        rect_set(&clear, g_layout.console.right - pf_ui_px(54),
+                 top + pf_ui_px(72), g_layout.console.right - pf_ui_px(12),
+                 top + pf_ui_px(96));
+        copy = clear;
+        OffsetRect(&copy, -pf_ui_px(48), 0);
+        hit_add(HIT_LOG_COPY, copy);
+        hit_add(HIT_LOG_CLEAR, clear);
+        pf_ui_button(dc, copy, L"复制", PF_BUTTON_TINY, control_part(HIT_LOG_COPY));
+        pf_ui_button(dc, clear, L"清空", PF_BUTTON_TINY, control_part(HIT_LOG_CLEAR));
+    } else {
     cy = (g_layout.console_head.top + g_layout.console_head.bottom) / 2;
     rect_set(&rc, g_layout.console_head.left + pf_ui_px(13),
              cy - pf_ui_px(3), g_layout.console_head.left + pf_ui_px(19),
@@ -5872,11 +6164,56 @@ static void draw_console(HDC dc)
                g_log_autoscroll ? L"自动滚动" : L"已暂停", rc,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
+    }
+
     body = g_layout.console_body;
     body.left += pf_ui_px(13);
     body.right -= pf_ui_px(13);
     body.top += pf_ui_px(8);
     body.bottom -= pf_ui_px(8);
+    if (g_layout.console.right - g_layout.console.left < pf_ui_px(520)) {
+        unsigned end, start;
+        int used = 0;
+        HGDIOBJ old_font = SelectObject(dc, pf_theme_cur.mono_small);
+        log_matches_update();
+        if (g_log_match_count == 0) {
+            SelectObject(dc, old_font);
+            pf_ui_empty(dc, body, L"暂无匹配日志", L"连接与规则事件将在此显示");
+            return;
+        }
+        g_log_offset = clamp_int(g_log_offset, 0, (int)g_log_match_count - 1);
+        end = g_log_match_count - (unsigned)g_log_offset;
+        start = end;
+        while (start > 0) {
+            RECT measure = {0, 0, body.right - body.left, 0};
+            int h;
+            DrawTextW(dc, g_log[g_log_matches[start - 1]], -1, &measure,
+                      DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            h = measure.bottom + pf_ui_px(16);
+            if (used + h > body.bottom - body.top && start < end)
+                break;
+            used += h;
+            --start;
+        }
+        {
+            int saved = SaveDC(dc);
+            int y = body.top;
+            IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
+            for (unsigned i = start; i < end; ++i) {
+                unsigned idx = g_log_matches[i];
+                RECT line = {body.left, y, body.right, y};
+                DrawTextW(dc, g_log[idx], -1, &line,
+                          DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+                pf_ui_text(dc, pf_theme_cur.mono_small, log_color(g_log_level[idx]),
+                           g_log[idx], line, DT_LEFT | DT_WORDBREAK |
+                           DT_NOPREFIX | DT_EDITCONTROL);
+                y = line.bottom + pf_ui_px(16);
+            }
+            RestoreDC(dc, saved);
+        }
+        SelectObject(dc, old_font);
+        return;
+    }
     {
         int line_h = pf_ui_px(18);
         int visible = (body.bottom - body.top) / line_h;
@@ -5927,12 +6264,14 @@ static void draw_status(HDC dc)
 {
     RECT rc;
     RECT dot;
+    RECT sep;
     RECT clock_rc;
-    wchar_t clock[16];
+    wchar_t clock[32];
     SYSTEMTIME now;
     COLORREF state_color;
     const wchar_t *state_text;
     int x;
+    int hint_left;
 
     switch (g_snap.state) {
     case PF_APP_ONLINE:
@@ -5981,32 +6320,46 @@ static void draw_status(HDC dc)
     x = rc.right + pf_ui_px(8);
     rect_set(&rc, x, g_layout.status.top, x + pf_ui_px(12),
              g_layout.status.bottom);
-    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.line, L"|", rc,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    rect_set(&sep, (rc.left + rc.right) / 2,
+             (g_layout.status.top + g_layout.status.bottom) / 2 - pf_ui_px(6),
+             (rc.left + rc.right) / 2 + pf_ui_px(1),
+             (g_layout.status.top + g_layout.status.bottom) / 2 + pf_ui_px(6));
+    pf_ui_fill(dc, &sep, pf_theme_cur.line_2);
 
     x = rc.right + pf_ui_px(9);
-    rect_set(&rc, x, g_layout.status.top,
-             g_layout.status.right - pf_ui_px(300), g_layout.status.bottom);
+    rect_set(&clock_rc, g_layout.status.right - pf_ui_px(14) - pf_ui_px(156),
+             g_layout.status.top, g_layout.status.right - pf_ui_px(14),
+             g_layout.status.bottom);
+    /* The host-key hint is right aligned and always drawn in full, so the
+       runtime description on its left shrinks instead of the hint. */
+    hint_left = clock_rc.left - pf_ui_px(20) -
+                pf_ui_text_width(dc, pf_theme_cur.mono_small,
+                                 L"known_hosts: %USERPROFILE%\\.ssh\\known_hosts");
+    if (hint_left < x + pf_ui_px(24))
+        hint_left = x + pf_ui_px(24);
+    rect_set(&rc, x, g_layout.status.top, hint_left - pf_ui_px(8),
+             g_layout.status.bottom);
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.muted,
                L"libssh 0.11.3 · mbedTLS · IOCP 数据面", rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
                DT_NOPREFIX);
 
     GetLocalTime(&now);
-    _snwprintf(clock, 16, L"%02u:%02u", now.wHour, now.wMinute);
-    clock[15] = L'\0';
-    rect_set(&clock_rc, g_layout.status.right - pf_ui_px(14) - pf_ui_px(40),
-             g_layout.status.top, g_layout.status.right - pf_ui_px(14),
-             g_layout.status.bottom);
+    _snwprintf(clock, sizeof(clock) / sizeof(clock[0]),
+               L"%04u/%02u/%02u %02u:%02u:%02u", now.wYear, now.wMonth,
+               now.wDay, now.wHour, now.wMinute, now.wSecond);
+    clock[(sizeof(clock) / sizeof(clock[0])) - 1] = L'\0';
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.muted, clock, clock_rc,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     rect_set(&rc, clock_rc.left - pf_ui_px(12), g_layout.status.top,
              clock_rc.left - pf_ui_px(4), g_layout.status.bottom);
-    pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.line, L"|", rc,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    rect_set(&sep, (rc.left + rc.right) / 2,
+             (g_layout.status.top + g_layout.status.bottom) / 2 - pf_ui_px(6),
+             (rc.left + rc.right) / 2 + pf_ui_px(1),
+             (g_layout.status.top + g_layout.status.bottom) / 2 + pf_ui_px(6));
+    pf_ui_fill(dc, &sep, pf_theme_cur.line_2);
 
-    rect_set(&rc, clock_rc.left - pf_ui_px(20) - pf_ui_px(250),
-             g_layout.status.top, clock_rc.left - pf_ui_px(20),
+    rect_set(&rc, hint_left, g_layout.status.top, clock_rc.left - pf_ui_px(20),
              g_layout.status.bottom);
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
                L"known_hosts: %USERPROFILE%\\.ssh\\known_hosts", rc,
@@ -6051,15 +6404,28 @@ static void socks_input_box(HDC dc, RECT rc, int field,
     } else {
         shown = socks_field_buffer(field);
     }
-    pf_ui_input(dc, rc, shown, placeholder, 1, focused);
-    if (focused && g_caret_on) {
-        int x = rc.left + pf_ui_px(10) +
-                pf_ui_text_width(dc, pf_theme_cur.connection_input, shown) +
-                pf_ui_px(1);
-
-        if (x < rc.right - pf_ui_px(8))
-            pf_ui_line(dc, x, rc.top + pf_ui_px(8), x,
-                       rc.bottom - pf_ui_px(8), pf_theme_cur.lime);
+    RECT text_rc = rc;
+    int width, caret_x;
+    g_socks_field_content[field] = rc;
+    OffsetRect(&g_socks_field_content[field], 0,
+               g_socks_scroll - g_socks_scroll_view.top);
+    text_rc.left += pf_ui_px(10);
+    text_rc.right -= pf_ui_px(10);
+    width = pf_ui_text_width(dc, pf_theme_cur.connection_input, shown);
+    if (focused && shown[0] != L'\0') {
+        /* This editor appends at the end: show the suffix while editing,
+           not an ellipsis that hides both new characters and the caret. */
+        pf_ui_input(dc, rc, L"", L"", 1, focused);
+        pf_ui_text(dc, pf_theme_cur.connection_input, pf_theme_cur.text, shown,
+                   text_rc, (width > text_rc.right - text_rc.left ? DT_RIGHT : DT_LEFT) |
+                            DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    } else {
+        pf_ui_input(dc, rc, shown, placeholder, 1, focused);
+    }
+    if (focused && g_caret_on && text_rc.right > text_rc.left) {
+        caret_x = min(text_rc.left + width, text_rc.right) + pf_ui_px(1);
+        pf_ui_line(dc, caret_x, rc.top + pf_ui_px(8), caret_x,
+                   rc.bottom - pf_ui_px(8), pf_theme_cur.lime);
     }
 }
 
@@ -6089,40 +6455,51 @@ static void draw_socks_page(HDC dc)
     static const wchar_t *const exit_labels[2] = {L"SSH 隧道", L"本机直连"};
     RECT card = g_layout.rules;
     RECT head, badge, rc, strip, cell, seg, sw, input, hint;
+    RECT apply_rc, form_clip;
     int pad = pf_ui_px(18);
     int gap = pf_ui_px(16);
     int label_h = pf_ui_px(16);
     int input_h = pf_ui_px(34);
     int row_gap = pf_ui_px(14);
     int col_w;
-    int left_x, right_x;
-    int y;
+    int left_x, right_x, form_right;
+    int y, saved_dc, view_h, track_h, thumb_h;
+    int title_w;
+    const wchar_t *service_state;
+    pf_badge_kind service_kind;
     wchar_t text[64];
     wchar_t traffic[32];
     unsigned long long moved = g_snap.socks_server_to_target +
                                g_snap.socks_server_to_client;
 
-    pf_ui_panel(dc, card);
-    col_w = (card.right - card.left - pad * 2 - gap) / 2;
+    pf_ui_card(dc, card, 0);
     left_x = card.left + pad;
+    form_right = card.right - pad - pf_ui_px(12);
+    col_w = (form_right - left_x - gap) / 2;
     right_x = left_x + col_w + gap;
 
     /* Header: title, state badge, enable switch. */
+    title_w = pf_ui_text_width(dc, pf_theme_cur.body_semi, L"SOCKS5 服务");
     rect_set(&head, left_x, card.top + pf_ui_px(13), card.right - pad,
              card.top + pf_ui_px(47));
     pf_ui_text(dc, pf_theme_cur.body_semi, pf_theme_cur.text, L"SOCKS5 服务",
                head, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    rect_set(&badge, head.left +
-                        pf_ui_text_width(dc, pf_theme_cur.body_semi,
-                                         L"SOCKS5 服务") + pf_ui_px(12),
-             head.top + pf_ui_px(7),
-             head.left + pf_ui_px(150), head.bottom - pf_ui_px(7));
-    if (g_snap.socks_server_listening)
-        pf_ui_badge(dc, badge, L"监听中", PF_BADGE_ON);
-    else if (g_snap.socks_server_enabled)
-        pf_ui_badge(dc, badge, L"启动失败", PF_BADGE_ERROR);
-    else
-        pf_ui_badge(dc, badge, L"未启用", PF_BADGE_GHOST);
+    if (g_snap.socks_server_listening) {
+        service_state = L"监听中";
+        service_kind = PF_BADGE_ON;
+    } else if (g_snap.socks_server_enabled) {
+        service_state = L"启动失败";
+        service_kind = PF_BADGE_ERROR;
+    } else {
+        service_state = L"未启用";
+        service_kind = PF_BADGE_GHOST;
+    }
+    rect_set(&badge, head.left + title_w + pf_ui_px(12),
+             head.top + pf_ui_px(4),
+             min(head.left + title_w + pf_ui_px(12) + pf_ui_px(120),
+                 head.right - pf_ui_px(118)),
+             head.bottom - pf_ui_px(4));
+    pf_ui_badge(dc, badge, service_state, service_kind);
 
     rect_set(&sw, head.right - pf_ui_px(40), head.top + pf_ui_px(9),
              head.right, head.bottom - pf_ui_px(9));
@@ -6163,13 +6540,40 @@ static void draw_socks_page(HDC dc)
     socks_format_bytes(traffic, 32, moved);
     socks_stat(dc, cell, L"流量", traffic);
 
+    /* Keep the service summary and apply action fixed; scroll only the form. */
+    rect_set(&apply_rc, card.right - pad - pf_ui_px(132),
+             card.bottom - pf_ui_px(14) - pf_ui_px(34),
+             card.right - pad, card.bottom - pf_ui_px(14));
+    rect_set(&form_clip, left_x, strip.bottom + pf_ui_px(8), form_right,
+             apply_rc.top - pf_ui_px(6));
+    g_socks_scroll_view = form_clip;
+    g_socks_scroll_max = form_clip.bottom > form_clip.top
+                             ? max(0, pf_ui_px(326) -
+                                         (form_clip.bottom - form_clip.top))
+                             : pf_ui_px(310);
+    if (g_socks_scroll > g_socks_scroll_max)
+        g_socks_scroll = g_socks_scroll_max;
+    if (g_socks_scroll < 0)
+        g_socks_scroll = 0;
+    if (g_socks_scroll_max > 0) {
+        rect_set(&g_socks_scroll_track, form_right + pf_ui_px(2),
+                 form_clip.top, card.right - pad - pf_ui_px(2),
+                 form_clip.bottom);
+    } else {
+        SetRectEmpty(&g_socks_scroll_track);
+        SetRectEmpty(&g_socks_scroll_thumb);
+    }
+    saved_dc = SaveDC(dc);
+    IntersectClipRect(dc, form_clip.left, form_clip.top,
+                      form_clip.right, form_clip.bottom);
+
     /* Row 0: bind address and port. */
-    y = strip.bottom + pf_ui_px(16);
+    y = strip.bottom + pf_ui_px(16) - g_socks_scroll;
     rect_set(&rc, left_x, y, left_x + col_w, y + label_h);
     socks_label(dc, rc, L"绑定地址", pf_theme_cur.muted);
     rect_set(&input, left_x, rc.bottom + pf_ui_px(4), left_x + col_w,
              rc.bottom + pf_ui_px(4) + input_h);
-    hit_add(HIT_SOCKS_FIELD_BIND, input);
+    hit_add_clipped(HIT_SOCKS_FIELD_BIND, input, &form_clip);
     socks_input_box(dc, input, SOCKS_FIELD_BIND, L"127.0.0.1", 0);
     rect_set(&hint, input.left, input.bottom + pf_ui_px(2), input.right,
              input.bottom + pf_ui_px(16));
@@ -6181,7 +6585,7 @@ static void draw_socks_page(HDC dc)
     socks_label(dc, rc, L"端口", pf_theme_cur.muted);
     rect_set(&input, right_x, rc.bottom + pf_ui_px(4),
              right_x + pf_ui_px(120), rc.bottom + pf_ui_px(4) + input_h);
-    hit_add(HIT_SOCKS_FIELD_PORT, input);
+    hit_add_clipped(HIT_SOCKS_FIELD_PORT, input, &form_clip);
     socks_input_box(dc, input, SOCKS_FIELD_PORT, L"1080", 0);
 
     /* Row 1: exit mode and authentication. */
@@ -6194,10 +6598,10 @@ static void draw_socks_page(HDC dc)
         RECT half = seg;
 
         half.right = (seg.left + seg.right) / 2;
-        hit_add(HIT_SOCKS_EXIT_SSH, half);
+        hit_add_clipped(HIT_SOCKS_EXIT_SSH, half, &form_clip);
         half = seg;
         half.left = (seg.left + seg.right) / 2;
-        hit_add(HIT_SOCKS_EXIT_DIRECT, half);
+        hit_add_clipped(HIT_SOCKS_EXIT_DIRECT, half, &form_clip);
     }
     pf_ui_segment(dc, seg, exit_labels, 2, g_socks_exit ? 1 : 0,
                   g_hover == HIT_SOCKS_EXIT_SSH ? 0
@@ -6208,7 +6612,7 @@ static void draw_socks_page(HDC dc)
     socks_label(dc, rc, L"认证", pf_theme_cur.muted);
     rect_set(&sw, right_x, rc.bottom + pf_ui_px(9), right_x + pf_ui_px(40),
              rc.bottom + pf_ui_px(31));
-    hit_add(HIT_SOCKS_AUTH, sw);
+    hit_add_clipped(HIT_SOCKS_AUTH, sw, &form_clip);
     pf_ui_switch(dc, sw, g_socks_auth, g_hover == HIT_SOCKS_AUTH);
     rect_set(&rc, sw.right + pf_ui_px(10), sw.top, right_x + col_w, sw.bottom);
     socks_label(dc, rc, L"用户名 / 密码（RFC 1929）", pf_theme_cur.muted);
@@ -6220,9 +6624,12 @@ static void draw_socks_page(HDC dc)
     rect_set(&input, left_x, rc.bottom + pf_ui_px(4), left_x + col_w,
              rc.bottom + pf_ui_px(4) + input_h);
     if (g_socks_auth) {
-        hit_add(HIT_SOCKS_FIELD_USER, input);
+        hit_add_clipped(HIT_SOCKS_FIELD_USER, input, &form_clip);
         socks_input_box(dc, input, SOCKS_FIELD_USER, L"可选", 0);
     } else {
+        g_socks_field_content[SOCKS_FIELD_USER] = input;
+        OffsetRect(&g_socks_field_content[SOCKS_FIELD_USER], 0,
+                   g_socks_scroll - form_clip.top);
         pf_ui_input(dc, input, g_socks_user, L"未启用认证", 1, 0);
     }
 
@@ -6231,37 +6638,61 @@ static void draw_socks_page(HDC dc)
     rect_set(&input, right_x, rc.bottom + pf_ui_px(4), right_x + col_w,
              rc.bottom + pf_ui_px(4) + input_h);
     if (g_socks_auth) {
-        hit_add(HIT_SOCKS_FIELD_PASS, input);
+        hit_add_clipped(HIT_SOCKS_FIELD_PASS, input, &form_clip);
         socks_input_box(dc, input, SOCKS_FIELD_PASS, L"必填", 1);
     } else {
+        g_socks_field_content[SOCKS_FIELD_PASS] = input;
+        OffsetRect(&g_socks_field_content[SOCKS_FIELD_PASS], 0,
+                   g_socks_scroll - form_clip.top);
         pf_ui_input(dc, input, L"", L"未启用认证", 1, 0);
     }
 
     /* Row 3: IP allow list. */
     y = input.bottom + pf_ui_px(16) + row_gap - pf_ui_px(8);
-    rect_set(&rc, left_x, y, card.right - pad, y + label_h);
+    rect_set(&rc, left_x, y, form_right, y + label_h);
     socks_label(dc, rc, L"IP 白名单", pf_theme_cur.muted);
-    rect_set(&input, left_x, rc.bottom + pf_ui_px(4), card.right - pad,
+    rect_set(&input, left_x, rc.bottom + pf_ui_px(4), form_right,
              rc.bottom + pf_ui_px(4) + input_h);
-    hit_add(HIT_SOCKS_FIELD_ALLOW, input);
+    hit_add_clipped(HIT_SOCKS_FIELD_ALLOW, input, &form_clip);
     socks_input_box(dc, input, SOCKS_FIELD_ALLOW,
                     L"留空允许所有来源；支持 IP 或 CIDR，逗号分隔", 0);
 
     rect_set(&hint, input.left, input.bottom + pf_ui_px(3),
-             card.right - pad, input.bottom + pf_ui_px(19));
+             form_right, input.bottom + pf_ui_px(19));
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
                L"示例：192.168.1.0/24, 10.0.0.5, 2001:db8::/32", hint,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    /* Footer: apply button. */
-    rect_set(&rc, card.right - pad - pf_ui_px(132),
-             card.bottom - pf_ui_px(14) - pf_ui_px(34),
-             card.right - pad, card.bottom - pf_ui_px(14));
-    hit_add(HIT_SOCKS_APPLY, rc);
-    pf_ui_button(dc, rc, L"保存并应用", PF_BUTTON_PRIMARY,
+    if (saved_dc != 0)
+        RestoreDC(dc, saved_dc);
+    if (g_socks_scroll_max > 0) {
+        view_h = g_socks_scroll_view.bottom - g_socks_scroll_view.top;
+        track_h = g_socks_scroll_track.bottom - g_socks_scroll_track.top;
+        thumb_h = view_h > 0
+                      ? track_h * view_h / (view_h + g_socks_scroll_max)
+                      : track_h;
+        if (thumb_h < pf_ui_px(24)) thumb_h = pf_ui_px(24);
+        if (thumb_h > track_h) thumb_h = track_h;
+        g_socks_scroll_thumb = g_socks_scroll_track;
+        g_socks_scroll_thumb.bottom = g_socks_scroll_thumb.top + thumb_h;
+        g_socks_scroll_thumb.top += g_socks_scroll_max > 0
+            ? (track_h - thumb_h) * g_socks_scroll / g_socks_scroll_max : 0;
+        g_socks_scroll_thumb.bottom = g_socks_scroll_thumb.top + thumb_h;
+        pf_ui_round(dc, g_socks_scroll_track, pf_ui_px(3),
+                    pf_theme_cur.panel_2, PF_COLOR_NONE);
+        pf_ui_round(dc, g_socks_scroll_thumb, pf_ui_px(3),
+                    g_socks_scroll_drag ? pf_theme_cur.lime
+                                        : pf_theme_cur.muted,
+                    PF_COLOR_NONE);
+    }
+
+    /* Footer stays visible while the form above scrolls. */
+    hit_add(HIT_SOCKS_APPLY, apply_rc);
+    pf_ui_button(dc, apply_rc, L"保存并应用", PF_BUTTON_PRIMARY,
                  control_part(HIT_SOCKS_APPLY));
 
-    rect_set(&hint, left_x, rc.top, rc.left - pf_ui_px(16), rc.bottom);
+    rect_set(&hint, left_x, apply_rc.top,
+             apply_rc.left - pf_ui_px(16), apply_rc.bottom);
     pf_ui_text(dc, pf_theme_cur.mono_small, pf_theme_cur.faint,
                L"SSH 隧道出口需要先连接会话；密码经 DPAPI 加密保存", hint,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS |
@@ -6270,52 +6701,50 @@ static void draw_socks_page(HDC dc)
 
 static void draw_page_pane(HDC dc)
 {
-    RECT tab = g_layout.page_tabs;
-
-    tab.right = tab.left + pf_ui_px(176);
-    hit_add(HIT_PAGE_FORWARD, tab);
-    pf_ui_button(dc, tab, L"端口转发 / SOCKS5",
-                 g_rule_tab < 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                 control_part(HIT_PAGE_FORWARD));
-    tab.left = tab.right + pf_ui_px(8);
-    tab.right = tab.left + pf_ui_px(92);
-    hit_add(HIT_RULE_TAB_TERM, tab);
-    pf_ui_button(dc, tab, L"终端",
-                 g_rule_tab == 2 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                 control_part(HIT_RULE_TAB_TERM));
-    tab.left = tab.right + pf_ui_px(8);
-    tab.right = tab.left + pf_ui_px(92);
-    hit_add(HIT_PAGE_SFTP, tab);
-    pf_ui_button(dc, tab, L"SFTP", g_rule_tab == 3 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST, control_part(HIT_PAGE_SFTP));
-    tab.left = tab.right + pf_ui_px(8);
-    tab.right = tab.left + pf_ui_px(120);
-    hit_add(HIT_PAGE_SOCKS_SERVER, tab);
-    pf_ui_button(dc, tab, L"SOCKS5 服务",
-                 g_rule_tab == 4 ? PF_BUTTON_PRIMARY : PF_BUTTON_GHOST,
-                 control_part(HIT_PAGE_SOCKS_SERVER));
-
-    if (g_rule_tab == 4) {
+    draw_workspace_tabs(dc);
+    if (g_rule_tab == 6) {
+        settings_draw(dc);
+    } else if (g_rule_tab == 5) {
+        draw_console(dc);
+    } else if (g_rule_tab == 4) {
         draw_socks_page(dc);
     } else {
-        if (g_rule_tab < 2) draw_hero(dc);
-        if (g_rule_tab != 3) draw_rules(dc);
+        if (g_rule_tab < 2)
+            draw_hero(dc);
+        if (g_rule_tab != 3)
+            draw_rules(dc);
     }
-    {
-        RECT area = g_layout.stage;
-        area.top = g_layout.page_tabs.bottom + pf_ui_px(12);
-        pf_ui_sftp_layout(g_window, area, g_rule_tab == 3);
-    }
+
 }
 
 static COLORREF pane_background(int pane)
 {
-    return pane == PF_PANE_PAGE || pane == PF_PANE_CONSOLE
+    return pane == PF_PANE_PAGE
                ? pf_theme_cur.bg
                : pf_theme_cur.bg_soft;
 }
 
 /* Paints one pane. The buffer covers only the invalid rectangle and its
    origin is moved so the drawing code keeps using main-window coordinates. */
+/* Keyboard focus ring: two one pixel outlines just inside the control edge,
+   following its corner radius. It is read from the pane's fresh hit map, so a
+   scrolled or re-laid-out button keeps its ring in the right place. */
+static void draw_focus_ring(HDC dc, int pane)
+{
+    RECT rc;
+    int radius = pf_theme_cur.radius_button;
+
+    if (!kb_focus_visible() || !kb_focus_rect(pane, &rc))
+        return;
+    if (radius < 3)
+        radius = 3;
+    InflateRect(&rc, -2, -2);
+    pf_ui_round(dc, rc, radius - 2, PF_COLOR_NONE, pf_theme_cur.lime);
+    InflateRect(&rc, -1, -1);
+    pf_ui_round(dc, rc, radius > 3 ? radius - 3 : 1, PF_COLOR_NONE,
+                pf_theme_cur.lime);
+}
+
 static void paint_pane(HWND window, int pane)
 {
     PAINTSTRUCT ps;
@@ -6339,18 +6768,17 @@ static void paint_pane(HWND window, int pane)
             pf_ui_line(buffer.dc, g_layout.rail.right - 1, g_layout.rail.top,
                        g_layout.rail.right - 1, g_layout.rail.bottom,
                        pf_theme_cur.line);
-            draw_rail(buffer.dc);
+            draw_connection_page(buffer.dc);
+            draw_session_details(buffer.dc);
             break;
         case PF_PANE_PAGE:
             draw_page_pane(buffer.dc);
-            break;
-        case PF_PANE_CONSOLE:
-            draw_console(buffer.dc);
             break;
         default:
             draw_status(buffer.dc);
             break;
         }
+        draw_focus_ring(buffer.dc, pane);
         /* BitBlt source coordinates are logical and would be moved by the
            viewport origin, so it is reset before the buffer is blitted. */
         SetViewportOrgEx(buffer.dc, 0, 0, NULL);
@@ -6558,7 +6986,6 @@ void pf_ui_shutdown(void)
 
 void pf_ui_apply_dpi(UINT dpi)
 {
-    hide_settings_popup();
     if (pf_theme_set_dpi(dpi)) {
         if (g_term_font != NULL) {
             DeleteObject(g_term_font);
@@ -6613,7 +7040,6 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 1;
     case WM_SIZE:
         ui_terminal_clear_selection();
-        hide_settings_popup();
         menu_hide();
         toast_hide();
         g_row_hover = -1;
@@ -6628,7 +7054,6 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         }
         return 0;
     case WM_MOVE:
-        hide_settings_popup();
         menu_hide();
         toast_hide();
         return 0;
@@ -6644,17 +7069,14 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     case WM_SETFOCUS:
         field_reset_blink();
+        ui_invalidate(&g_layout.session_details);
         return 0;
     case WM_KILLFOCUS:
-        /* Focus can land on the settings popup itself when it is clicked;
-           hiding it then would swallow the click. */
-        if ((HWND)wparam != g_settings_window) {
-            hide_settings_popup();
-            menu_hide();
-        }
+        menu_hide();
         g_caret_on = 0;
         g_field_high_surrogate = 0;
         g_field_drag = FIELD_NONE;
+        ui_invalidate(&g_layout.session_details);
         InvalidateRect(window, &g_layout.rail_card1, FALSE);
         InvalidateRect(window, &g_layout.rules_body, FALSE);
         return 0;
@@ -6665,6 +7087,16 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         pf_hit_id id = hit_find_ex(x, y, &index);
         TRACKMOUSEEVENT track;
 
+        if (g_session_scroll_drag && (wparam & MK_LBUTTON)) {
+            int travel = (g_session_scroll_track.bottom - g_session_scroll_track.top) -
+                         (g_session_scroll_thumb.bottom - g_session_scroll_thumb.top);
+            int position = clamp_int(y - g_session_scroll_grab -
+                                     g_session_scroll_track.top, 0, max(0, travel));
+            if (travel > 0)
+                g_session_scroll = (int)((long long)position * g_session_scroll_max / travel);
+            ui_invalidate(&g_layout.session_details);
+            return 0;
+        }
         if (g_term_scroll_drag && (wparam & MK_LBUTTON)) {
             int travel = (g_term_scroll_track.bottom - g_term_scroll_track.top) -
                          (g_term_scroll_thumb.bottom - g_term_scroll_thumb.top);
@@ -6674,6 +7106,31 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             if (position > travel) position = travel;
             if (travel > 0)
                 ui_terminal_scroll_to(history - (int)((long long)position * history / travel));
+            return 0;
+        }
+        if (g_rule_scroll_drag && (wparam & MK_LBUTTON)) {
+            int travel = (g_rule_scroll_track.bottom - g_rule_scroll_track.top) -
+                         (g_rule_scroll_thumb.bottom - g_rule_scroll_thumb.top);
+            int position = y - g_rule_scroll_grab - g_rule_scroll_track.top;
+            int maximum = rule_filtered_count() - g_rule_visible;
+            if (position < 0) position = 0;
+            if (position > travel) position = travel;
+            if (travel > 0 && maximum > 0)
+                g_rule_scroll = (int)((long long)position * maximum / travel);
+            g_row_hover = -1;
+            InvalidateRect(window, &g_layout.rules_body, FALSE);
+            return 0;
+        }
+        if (g_socks_scroll_drag && (wparam & MK_LBUTTON)) {
+            int travel = (g_socks_scroll_track.bottom - g_socks_scroll_track.top) -
+                         (g_socks_scroll_thumb.bottom - g_socks_scroll_thumb.top);
+            int position = y - g_socks_scroll_grab - g_socks_scroll_track.top;
+            if (position < 0) position = 0;
+            if (position > travel) position = travel;
+            if (travel > 0)
+                g_socks_scroll = (int)((long long)position *
+                                       g_socks_scroll_max / travel);
+            InvalidateRect(window, &g_layout.rules, FALSE);
             return 0;
         }
         if (g_term_selecting && (wparam & MK_LBUTTON)) {
@@ -6727,7 +7184,6 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             InvalidateRect(window, &g_layout.rules, FALSE);
             InvalidateRect(window, &g_layout.hero, FALSE);
             InvalidateRect(window, &g_layout.page_tabs, FALSE);
-            InvalidateRect(window, &g_layout.rail_settings, FALSE);
         }
         return 0;
     case WM_MOUSEWHEEL: {
@@ -6739,7 +7195,18 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         pt.x = GET_X_LPARAM(lparam);
         pt.y = GET_Y_LPARAM(lparam);
         ScreenToClient(window, &pt);
-        if (!PtInRect(&g_layout.rules_body, pt)) {
+        if (PtInRect(&g_layout.session_details, pt)) {
+            if (g_session_scroll_max > 0) {
+                g_session_wheel_remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+                delta = g_session_wheel_remainder / WHEEL_DELTA;
+                g_session_wheel_remainder %= WHEEL_DELTA;
+                g_session_scroll = clamp_int(g_session_scroll - delta * pf_ui_px(36),
+                                             0, g_session_scroll_max);
+                ui_invalidate(&g_layout.session_details);
+            }
+            return 0;
+        }
+        if (g_rule_tab == 5) {
             if (!PtInRect(&g_layout.console_body, pt))
                 break;
             delta = GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA;
@@ -6750,6 +7217,20 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             InvalidateRect(window, &g_layout.console_body, FALSE);
             return 0;
         }
+        if (g_rule_tab == 4 &&
+            (PtInRect(&g_socks_scroll_view, pt) || PtInRect(&g_socks_scroll_track, pt))) {
+            if (g_socks_scroll_max <= 0)
+                return 0;
+            g_socks_wheel_remainder += GET_WHEEL_DELTA_WPARAM(wparam);
+            delta = g_socks_wheel_remainder / WHEEL_DELTA;
+            g_socks_wheel_remainder %= WHEEL_DELTA;
+            g_socks_scroll -= delta * pf_ui_px(36);
+            g_socks_scroll = clamp_int(g_socks_scroll, 0,
+                                       g_socks_scroll_max);
+            InvalidateRect(window, &g_layout.rules, FALSE);
+            return 0;
+        }
+        if (!PtInRect(&g_layout.rules_body, pt)) break;
         if (g_rule_tab == 2) {
             max_scroll = g_terminal != NULL
                              ? pf_terminal_scrollback_count(g_terminal) : 0;
@@ -6840,7 +7321,12 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     }
     case WM_CAPTURECHANGED:
+        /* Capture can be lost outside any thumb; always end every drag. */
         g_term_scroll_drag = 0;
+        g_rule_scroll_drag = 0;
+        g_socks_scroll_drag = 0;
+        g_session_scroll_drag = 0;
+        ui_invalidate(&g_layout.session_details);
         g_term_selecting = 0;
         g_field_drag = FIELD_NONE;
         return 0;
@@ -6922,6 +7408,56 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         }
         return DefWindowProcW(window, message, wparam, lparam);
     case WM_KEYDOWN:
+        if (g_session_focus) {
+            int step = max(pf_ui_px(16),
+                           g_session_view.bottom - g_session_view.top - pf_ui_px(16));
+            switch (wparam) {
+            case VK_UP: g_session_scroll -= pf_ui_px(16); break;
+            case VK_DOWN: g_session_scroll += pf_ui_px(16); break;
+            case VK_PRIOR: g_session_scroll -= step; break;
+            case VK_NEXT: g_session_scroll += step; break;
+            case VK_HOME: g_session_scroll = 0; break;
+            case VK_END: g_session_scroll = g_session_scroll_max; break;
+            case VK_TAB:
+            case VK_ESCAPE:
+                g_session_focus = 0;
+                ui_focus_move(1);
+                break;
+            default:
+                return 0;
+            }
+            g_session_scroll = clamp_int(g_session_scroll, 0, g_session_scroll_max);
+            ui_invalidate(&g_layout.session_details);
+            return 0;
+        }
+        if (g_rule_tab == 4 && g_socks_focus == SOCKS_FIELD_NONE &&
+            g_focus == FIELD_NONE &&
+            (wparam == VK_UP || wparam == VK_DOWN ||
+             wparam == VK_PRIOR || wparam == VK_NEXT)) {
+            int step = wparam == VK_PRIOR || wparam == VK_NEXT
+                           ? g_socks_scroll_view.bottom - g_socks_scroll_view.top
+                           : pf_ui_px(36);
+            g_socks_scroll += (wparam == VK_UP || wparam == VK_PRIOR)
+                                  ? -step : step;
+            g_socks_scroll = clamp_int(g_socks_scroll, 0,
+                                       g_socks_scroll_max);
+            InvalidateRect(window, &g_layout.rules, FALSE);
+            return 0;
+        }
+        if (g_rule_tab < 2 && g_focus == FIELD_NONE &&
+            (wparam == VK_UP || wparam == VK_DOWN ||
+             wparam == VK_PRIOR || wparam == VK_NEXT)) {
+            int max_scroll = rule_filtered_count() - g_rule_visible;
+            int step = wparam == VK_PRIOR || wparam == VK_NEXT
+                           ? g_rule_visible - 1 : 1;
+            if (step < 1) step = 1;
+            g_rule_scroll += (wparam == VK_UP || wparam == VK_PRIOR)
+                                 ? -step : step;
+            g_rule_scroll = clamp_int(g_rule_scroll, 0,
+                                      max_scroll > 0 ? max_scroll : 0);
+            InvalidateRect(window, &g_layout.rules_body, FALSE);
+            return 0;
+        }
         if (g_rule_tab == 4 && g_socks_focus != SOCKS_FIELD_NONE) {
             int shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
@@ -6992,16 +7528,22 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         }
         switch (wparam) {
         case VK_TAB:
-            ui_focus_next();
+            ui_focus_move((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
             return 0;
         case VK_ESCAPE:
-            if (g_settings_open) {
-                hide_settings_popup();
-            } else if (g_terminal_focus) {
+            if (g_terminal_focus) {
                 ui_terminal_send_key(VK_ESCAPE);
             } else if (g_focus != FIELD_NONE) {
                 g_focus = FIELD_NONE;
+                g_kb_focus = HIT_NONE;
+                g_kb_focus_index = -1;
+                g_kb_cues = 0;
                 InvalidateRect(window, &g_layout.rail_card1, FALSE);
+            } else if (g_kb_focus != HIT_NONE) {
+                kb_invalidate_hit(g_kb_focus, g_kb_focus_index);
+                g_kb_focus = HIT_NONE;
+                g_kb_focus_index = -1;
+                g_kb_cues = 0;
             }
             return 0;
         case VK_RETURN:
@@ -7009,7 +7551,14 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
                 ui_terminal_send_key(VK_RETURN);
                 return 0;
             }
+            ui_kb_activate();
             return 0;
+        case VK_SPACE:
+            if (kb_focus_visible()) {
+                ui_kb_activate();
+                return 0;
+            }
+            break;
         case VK_UP:
         case VK_DOWN:
         case VK_BACK:
