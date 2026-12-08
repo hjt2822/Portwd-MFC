@@ -183,33 +183,45 @@ int pf_app_save_config(const pf_app_credentials *creds);
  */
 int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
                     unsigned short local_port);
+/* 功能：提交新增转发或 SOCKS5 规则的请求，并支持指定本地转发的目标主机。 */
 int pf_app_add_rule_ex(pf_rule_kind kind, unsigned short remote_port,
                        unsigned short local_port, const char *target_host);
 /* Updates in place, preserving direction and enabled state. */
 int pf_app_update_rule(int index, const pf_rule *rule);
+/* 功能：异步提交删除指定索引规则的请求。 */
 int pf_app_remove_rule(int index);
 /* Re-inserts a deleted row (undo), restoring its runtime switch. */
 int pf_app_restore_rule(int index, const pf_rule *rule, int enabled);
 /* Runtime-only switches; rejected while no session exists. */
 int pf_app_set_rule_enabled(int index, int enabled);
+/* 功能：提交批量启用或停用全部规则的请求，仅影响运行时状态且无会话时拒绝执行。 */
 int pf_app_set_all_rules(int enabled);
 
 /* Runs one command on the live session; the command and its stdout are posted
    to the UI terminal over PF_WM_APP_TERM. Returns 0 when queued, -1 when the
    command is empty or the queue is full. */
 int pf_app_exec(const char *command);
+/* 功能：复制凭据并异步提交独立 SFTP 会话连接请求。 */
 int pf_app_sftp_connect(const pf_app_credentials *creds);
+/* 功能：取消当前 SFTP 操作，并异步提交断开 SFTP 会话的请求。 */
 int pf_app_sftp_disconnect(void);
+/* 功能：复制凭据并异步提交独立终端 SSH 会话连接请求。 */
 int pf_app_terminal_connect(const pf_app_credentials *creds);
+/* 功能：异步提交断开独立终端 SSH 会话的请求。 */
 int pf_app_terminal_disconnect(void);
+/* 功能：提交兼容性的 shell 启动请求；独立终端认证成功后会自动启动 shell。 */
 int pf_app_shell_start(void);
 #ifdef PF_APP_TEST
+/* 功能：使用指定主机密钥文件启动测试控制线程，不读取应用目录中的配置、凭据或日志。 */
 int pf_app_init_test(HWND window, const wchar_t *known_hosts);
 #endif
 /* Bounded atomic queue submission; below the SSH layer's 4096-byte buffer. */
 #define PF_APP_SHELL_INPUT_MAX 2048u
+/* 功能：复制长度不超过 PF_APP_SHELL_INPUT_MAX 的终端输入，附带会话代次异步提交。 */
 int pf_app_shell_write(const char *input, size_t length);
+/* 功能：校验终端行列数并异步提交 shell 窗口尺寸调整请求。 */
 int pf_app_shell_resize(unsigned cols, unsigned rows);
+/* 功能：为当前终端会话异步提交 shell 中断请求。 */
 int pf_app_shell_interrupt(void);
 
 #ifdef __cplusplus

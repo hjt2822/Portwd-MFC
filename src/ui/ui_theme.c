@@ -25,6 +25,7 @@ static HBITMAP g_buffer_bitmap;
 static int g_buffer_width;
 static int g_buffer_height;
 
+/* 功能：释放可复用的双缓冲设备上下文和位图，并清零缓存尺寸。 */
 static void release_buffer_cache(void)
 {
     if (g_buffer_bitmap != NULL)
@@ -37,6 +38,7 @@ static void release_buffer_cache(void)
     g_buffer_height = 0;
 }
 
+/* 功能：把深色/浅色模式及标题栏颜色应用到当前窗口（Win10 旧版属性自动回退）。 */
 static void apply_frame(pf_theme_kind kind)
 {
     DWORD dark = (kind == PF_THEME_LIGHT) ? 0 : 1;
@@ -63,6 +65,7 @@ static void apply_frame(pf_theme_kind kind)
 /* a theme switch never relayouts the window.                          */
 /* ------------------------------------------------------------------ */
 
+/* 功能：填充“林绿”主题的全部颜色令牌。 */
 static void palette_forest(void)
 {
     pf_theme_cur.bg = RGB(9, 13, 12);
@@ -113,6 +116,7 @@ static void palette_forest(void)
     pf_theme_cur.badge_error_text = RGB(247, 174, 174);
 }
 
+/* 功能：填充“海洋”主题的全部颜色令牌。 */
 static void palette_ocean(void)
 {
     pf_theme_cur.bg = RGB(15, 23, 42);
@@ -164,6 +168,7 @@ static void palette_ocean(void)
     pf_theme_cur.badge_error_text = RGB(247, 174, 174);
 }
 
+/* 功能：填充“云白”浅色主题的全部颜色令牌。 */
 static void palette_light(void)
 {
     pf_theme_cur.bg = RGB(241, 245, 249);
@@ -214,6 +219,7 @@ static void palette_light(void)
     pf_theme_cur.badge_error_text = RGB(174, 38, 38);
 }
 
+/* 功能：按主题种类分派到对应调色板，未知值使用林绿主题。 */
 static void paint_palette(pf_theme_kind kind)
 {
     switch (kind) {
@@ -229,6 +235,7 @@ static void paint_palette(pf_theme_kind kind)
     }
 }
 
+/* 功能：按逻辑像素、字重和字体名创建已按 DPI 缩放的 GDI 字体。 */
 static HFONT make_font(int logical_px, int weight, const wchar_t *face)
 {
     int height = -MulDiv(logical_px, (int)pf_theme_cur.dpi, 96);
@@ -238,6 +245,7 @@ static HFONT make_font(int logical_px, int weight, const wchar_t *face)
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, face);
 }
 
+/* 功能：销毁旧字体并重新创建整套界面字体，同时计算圆角半径。 */
 static void create_fonts(void)
 {
     DeleteObject(pf_theme_cur.body);
@@ -279,6 +287,7 @@ static void create_fonts(void)
     pf_theme_cur.radius_chip = pf_ui_px(6);
 }
 
+/* 功能：初始化主题系统：读取窗口 DPI、应用默认调色板/边框并创建字体。 */
 int pf_theme_init(HWND window)
 {
     memset(&pf_theme_cur, 0, sizeof(pf_theme_cur));
@@ -295,6 +304,7 @@ int pf_theme_init(HWND window)
     return pf_theme_cur.body != NULL ? 0 : -1;
 }
 
+/* 功能：切换主题调色板并重新应用窗口边框；返回主题是否发生变化。 */
 int pf_theme_apply(pf_theme_kind kind)
 {
     int changed;
@@ -313,11 +323,13 @@ int pf_theme_apply(pf_theme_kind kind)
     return changed;
 }
 
+/* 功能：返回当前主题种类。 */
 pf_theme_kind pf_theme_kind_cur(void)
 {
     return g_theme_kind;
 }
 
+/* 功能：返回主题的本地化显示名称。 */
 const wchar_t *pf_theme_label(pf_theme_kind kind)
 {
     switch (kind) {
@@ -330,6 +342,7 @@ const wchar_t *pf_theme_label(pf_theme_kind kind)
     }
 }
 
+/* 功能：更新主题 DPI 并重建字体；DPI 未变化时返回 0，变化返回 1。 */
 int pf_theme_set_dpi(UINT dpi)
 {
     if (dpi == 0 || dpi == pf_theme_cur.dpi)
@@ -339,16 +352,19 @@ int pf_theme_set_dpi(UINT dpi)
     return 1;
 }
 
+/* 功能：返回当前 DPI，未初始化时按 96 处理。 */
 UINT pf_theme_dpi(void)
 {
     return pf_theme_cur.dpi == 0 ? 96 : pf_theme_cur.dpi;
 }
 
+/* 功能：把 96 DPI 下的逻辑像素换算为当前 DPI 的物理像素。 */
 int pf_ui_px(int logical)
 {
     return MulDiv(logical, (int)pf_theme_dpi(), 96);
 }
 
+/* 功能：释放双缓冲缓存和全部字体，并清零主题状态。 */
 void pf_theme_shutdown(void)
 {
     release_buffer_cache();
@@ -369,6 +385,7 @@ void pf_theme_shutdown(void)
     g_theme_window = NULL;
 }
 
+/* 功能：用指定颜色填充矩形区域。 */
 void pf_ui_fill(HDC dc, const RECT *rc, COLORREF color)
 {
     HBRUSH brush = CreateSolidBrush(color);
@@ -382,6 +399,7 @@ void pf_ui_fill(HDC dc, const RECT *rc, COLORREF color)
     DeleteObject(brush);
 }
 
+/* 功能：用指定颜色绘制 1 像素矩形边框。 */
 void pf_ui_frame(HDC dc, const RECT *rc, COLORREF color)
 {
     HBRUSH brush = CreateSolidBrush(color);
@@ -395,6 +413,7 @@ void pf_ui_frame(HDC dc, const RECT *rc, COLORREF color)
     DeleteObject(brush);
 }
 
+/* 功能：用指定颜色绘制一条 1 像素直线。 */
 void pf_ui_line(HDC dc, int x1, int y1, int x2, int y2, COLORREF color)
 {
     HPEN pen = CreatePen(PS_SOLID, 1, color);
@@ -409,6 +428,7 @@ void pf_ui_line(HDC dc, int x1, int y1, int x2, int y2, COLORREF color)
     DeleteObject(pen);
 }
 
+/* 功能：绘制圆角矩形，可分别指定填充色和边框色（PF_COLOR_NONE 表示透明）。 */
 void pf_ui_round(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border)
 {
     HBRUSH brush = NULL;
@@ -436,6 +456,7 @@ void pf_ui_round(HDC dc, RECT rc, int radius, COLORREF fill, COLORREF border)
     DeleteObject(brush);
 }
 
+/* 功能：绘制面板底色、边框和顶部高光条。 */
 void pf_ui_panel(HDC dc, RECT rc)
 {
     RECT hi;
@@ -449,6 +470,7 @@ void pf_ui_panel(HDC dc, RECT rc)
     pf_ui_fill(dc, &hi, pf_theme_cur.panel_hi);
 }
 
+/* 功能：绘制圆角卡片，raised 控制是否使用抬升底色和更亮的边框。 */
 void pf_ui_card(HDC dc, RECT rc, int raised)
 {
     COLORREF fill = raised ? pf_theme_cur.panel_raised : pf_theme_cur.panel;
@@ -466,6 +488,7 @@ void pf_ui_card(HDC dc, RECT rc, int raised)
         pf_ui_fill(dc, &hi, pf_theme_cur.panel_hi);
 }
 
+/* 功能：以指定字体、颜色和格式在矩形内绘制文本（透明背景）。 */
 void pf_ui_text(HDC dc, HFONT font, COLORREF color, const wchar_t *text,
                 RECT rc, UINT format)
 {
@@ -477,6 +500,7 @@ void pf_ui_text(HDC dc, HFONT font, COLORREF color, const wchar_t *text,
     SelectObject(dc, old);
 }
 
+/* 功能：准备可复用的双缓冲 DC/位图，填充背景并输出绘制上下文；区域非法时返回 0。 */
 int pf_ui_buffer_begin(HDC target, const RECT *area, COLORREF background,
                        pf_ui_buffer *buffer)
 {
@@ -522,6 +546,7 @@ int pf_ui_buffer_begin(HDC target, const RECT *area, COLORREF background,
     return 1;
 }
 
+/* 功能：把双缓冲内容一次性拷贝到目标 DC，并恢复/清理缓冲状态。 */
 void pf_ui_buffer_end(pf_ui_buffer *buffer, const RECT *area)
 {
     if (buffer->dc == NULL)

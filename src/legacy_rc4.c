@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* 功能：执行标准 RC4 流加密/解密（同一操作），原地输入输出缓冲区由调用方提供。 */
 int pf_rc4(const unsigned char *key, size_t key_len,
            const unsigned char *in, size_t in_len,
            unsigned char *out)
@@ -43,6 +44,7 @@ int pf_rc4(const unsigned char *key, size_t key_len,
     return 0;
 }
 
+/* 功能：把单个十六进制字符转为数值，非法字符返回 -1。 */
 static int hex_val(char c)
 {
     if (c >= '0' && c <= '9')
@@ -54,6 +56,7 @@ static int hex_val(char c)
     return -1;
 }
 
+/* 功能：解密 Delphi 旧版 cfg.ini 的十六进制密文，返回堆分配的明文字符串。 */
 char *pf_legacy_rc4_decrypt(const char *hex)
 {
     size_t len, i;
@@ -107,6 +110,7 @@ char *pf_legacy_rc4_decrypt(const char *hex)
     return result;
 }
 
+/* 功能：用旧版密钥加密字符串并输出大写十六进制文本，返回堆分配结果。 */
 char *pf_legacy_rc4_encrypt(const char *plain)
 {
     static const char digits[] = "0123456789ABCDEF";

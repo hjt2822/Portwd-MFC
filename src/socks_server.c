@@ -42,6 +42,7 @@ static unsigned long long g_to_client;
 static ULONGLONG g_reject_log_ms;
 static char g_detail[256];
 
+/* 功能：初始化 SOCKS 服务使用的全局临界区，供 InitOnce 回调执行。 */
 static BOOL CALLBACK socks_lock_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
     (void)once;
@@ -51,16 +52,19 @@ static BOOL CALLBACK socks_lock_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
     return TRUE;
 }
 
+/* 功能：确保全局临界区只初始化一次。 */
 static void socks_ensure_lock(void)
 {
     InitOnceExecuteOnce(&g_once, socks_lock_init, NULL, NULL);
 }
 
+/* 功能：检查 SOCKS 服务是否已收到停止请求。 */
 static int socks_stopping(void)
 {
     return InterlockedCompareExchange(&g_stop_request, 0, 0) != 0;
 }
 
+/* 功能：在线程锁保护下格式化并更新服务状态详情文本。 */
 static void set_detail(const char *fmt, ...)
 {
     va_list ap;
@@ -76,6 +80,7 @@ static void set_detail(const char *fmt, ...)
 /* Socket helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* 功能：在指定毫秒超时内等待套接字可读或可写，将中断视为暂未就绪。 */
 static int wait_socket(SOCKET s, int write, DWORD timeout_ms)
 {
     fd_set set;
@@ -95,7 +100,7 @@ static int wait_socket(SOCKET s, int write, DWORD timeout_ms)
     return rc;
 }
 
-/* Reads/writes exactly len bytes, polling the stop flag every 100 ms. */
+/* 功能：在截止时间前精确读取指定字节数，并每 100 毫秒检查停止标志。 */
 static int read_exact(SOCKET s, void *buf, size_t len, DWORD deadline)
 {
     unsigned char *p = buf;
@@ -124,6 +129,7 @@ static int read_exact(SOCKET s, void *buf, size_t len, DWORD deadline)
     return 0;
 }
 
+/* 功能：精确发送指定字节数，阻塞时按 100 毫秒等待并检查停止标志，出错时失败。 */
 static int write_all(SOCKET s, const void *buf, size_t len)
 {
     const char *p = buf;
@@ -149,6 +155,7 @@ static int write_all(SOCKET s, const void *buf, size_t len)
     return 0;
 }
 
+/* 功能：向 SOCKS 客户端发送包含指定状态码的 IPv4 格式响应。 */
 static void send_reply(SOCKET s, unsigned char code)
 {
     unsigned char reply[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
@@ -161,6 +168,7 @@ static void send_reply(SOCKET s, unsigned char code)
 /* Access control                                                      */
 /* ------------------------------------------------------------------ */
 
+/* 功能：提取 IPv4 或 IPv6 对端地址，并将 IPv4 映射 IPv6 地址归一化为 IPv4。 */
 static int peer_bytes(const struct sockaddr_storage *peer, int *family,
                       unsigned char *addr)
 {
@@ -189,6 +197,7 @@ static int peer_bytes(const struct sockaddr_storage *peer, int *family,
     return -1;
 }
 
+/* 功能：将对端套接字地址转换为文本形式；无法转换时输出空字符串。 */
 static void peer_text(const struct sockaddr_storage *peer, char *out,
                       size_t capacity)
 {
@@ -202,6 +211,7 @@ static void peer_text(const struct sockaddr_storage *peer, char *out,
         out[0] = '\0';
 }
 
+/* 功能：解析单个 IP 或 CIDR 访问控制项，并判断其是否匹配指定地址。 */
 static int acl_token_match(const char *text, size_t length, int family,
                            const unsigned char *addr)
 {
@@ -252,6 +262,7 @@ static int acl_token_match(const char *text, size_t length, int family,
     return 1;
 }
 
+/* 功能：按逗号、空白或分号分隔解析访问控制列表，判断对端是否被允许。 */
 static int acl_allows(const char *list,
                       const struct sockaddr_storage *peer)
 {
@@ -285,6 +296,7 @@ static int acl_allows(const char *list,
 /* Listener                                                            */
 /* ------------------------------------------------------------------ */
 
+/* 功能：在指定绑定地址和端口创建并监听非阻塞 TCP 套接字。 */
 static SOCKET open_listener(const char *bind_addr, unsigned short port)
 {
     struct addrinfo hints;
@@ -325,6 +337,7 @@ static SOCKET open_listener(const char *bind_addr, unsigned short port)
     return listener;
 }
 
+/* 功能：比较凭据长度并累计公共长度内的字节差异，判断收到的凭据是否匹配。 */
 static int secret_equal(const char *got, size_t got_len, const char *want)
 {
     size_t want_len = strlen(want);
@@ -336,6 +349,7 @@ static int secret_equal(const char *got, size_t got_len, const char *want)
     return diff == 0;
 }
 
+/* 功能：协商 SOCKS5 认证方式，并按配置选择无认证或用户名密码认证。 */
 static int socks_greet(SOCKET s, const pf_socks_options *options,
                        DWORD deadline)
 {
@@ -377,6 +391,7 @@ static int socks_greet(SOCKET s, const pf_socks_options *options,
     return write_all(s, reply, 2) == 0 ? 0 : -1;
 }
 
+/* 功能：读取并校验 SOCKS5 用户名密码认证请求，完整校验后发送结果并清除凭据缓存。 */
 static int socks_authenticate(SOCKET s, const pf_socks_options *options,
                               DWORD deadline)
 {
@@ -410,7 +425,7 @@ static int socks_authenticate(SOCKET s, const pf_socks_options *options,
     return ok ? 0 : -1;
 }
 
-/* Parses a CONNECT request. *code receives a SOCKS reply code on failure. */
+/* 功能：解析 SOCKS5 CONNECT 请求中的目标地址和端口，失败时设置响应状态码。 */
 static int socks_request(SOCKET s, char *host, size_t capacity,
                          unsigned short *port, DWORD deadline,
                          unsigned char *code)
@@ -467,6 +482,7 @@ static int socks_request(SOCKET s, char *host, size_t capacity,
     return 0;
 }
 
+/* 功能：将 Winsock 连接错误映射为对应的 SOCKS5 响应状态码。 */
 static int connect_error_code(int error)
 {
     switch (error) {
@@ -482,7 +498,7 @@ static int connect_error_code(int error)
     }
 }
 
-/* Non-blocking connect to the first usable address. */
+/* 功能：解析目标地址，以非阻塞方式连接首个可用地址，失败时设置 SOCKS 错误码。 */
 static SOCKET direct_connect(const char *host, unsigned short port,
                              unsigned char *code)
 {
@@ -570,6 +586,7 @@ static SOCKET direct_connect(const char *host, unsigned short port,
     return remote;
 }
 
+/* 功能：在 SOCKS 客户端与直连目标之间双向转发数据，并累计传输字节数。 */
 static void direct_relay(socks_client *client, SOCKET remote)
 {
     char *buffer = malloc(SOCKS_BUF_SIZE);
@@ -627,7 +644,8 @@ static void direct_relay(socks_client *client, SOCKET remote)
     LeaveCriticalSection(&g_lock);
 }
 
-/* Returns 1 when the socket was handed to the SSH session. */
+/* 功能：完成客户端握手、认证与 CONNECT 请求，并选择 SSH 或直连出口；
+   套接字成功交给 SSH 会话接管时返回 1。 */
 static int serve_client(socks_client *client, const pf_socks_options *options)
 {
     pf_forward_manager *forward;
@@ -686,6 +704,7 @@ static int serve_client(socks_client *client, const pf_socks_options *options)
     return 0;
 }
 
+/* 功能：移除客户端登记并减少工作线程数，关闭其直连目标及按需关闭客户端套接字。 */
 static void client_finish(socks_client *client, int close_socket)
 {
     SOCKET peer;
@@ -711,6 +730,7 @@ static void client_finish(socks_client *client, int close_socket)
         closesocket(client->socket);
 }
 
+/* 功能：作为客户端线程入口处理会话，清除配置副本并释放未移交的连接资源。 */
 static unsigned __stdcall client_worker(void *opaque)
 {
     socks_client *client = opaque;
@@ -728,6 +748,7 @@ static unsigned __stdcall client_worker(void *opaque)
     return 0;
 }
 
+/* 功能：记录一次客户端拒绝并关闭套接字、释放尚未登记的客户端对象。 */
 static void reject_client(socks_client *client)
 {
     EnterCriticalSection(&g_lock);
@@ -738,6 +759,7 @@ static void reject_client(socks_client *client)
     free(client);
 }
 
+/* 功能：检查新连接的白名单与容量限制，配置套接字并启动客户端工作线程。 */
 static void accept_client(SOCKET socket, const struct sockaddr_storage *peer)
 {
     char text[64];
@@ -815,6 +837,7 @@ static void accept_client(SOCKET socket, const struct sockaddr_storage *peer)
     CloseHandle(thread);
 }
 
+/* 功能：作为监听线程入口轮询并接收 TCP 连接，直到收到停止请求或监听出错。 */
 static unsigned __stdcall listener_thread(void *opaque)
 {
     SOCKET listener = (SOCKET)(uintptr_t)opaque;
@@ -857,6 +880,7 @@ static unsigned __stdcall listener_thread(void *opaque)
 /* Public API                                                          */
 /* ------------------------------------------------------------------ */
 
+/* 功能：停止旧服务并按配置启动独立 SOCKS5 监听，初始化出口、计数和状态信息。 */
 int pf_socks_server_start(const pf_socks_options *options,
                           pf_forward_manager *forward)
 {
@@ -942,6 +966,7 @@ int pf_socks_server_start(const pf_socks_options *options,
     return 0;
 }
 
+/* 功能：停止监听并唤醒所有握手和直连转发，等待工作线程退出后释放 Winsock 资源。 */
 void pf_socks_server_stop(void)
 {
     SOCKET listener;
@@ -1004,6 +1029,7 @@ void pf_socks_server_stop(void)
         WSACleanup();
 }
 
+/* 功能：在线程锁保护下更新 SSH 出口所使用的转发管理器指针。 */
 void pf_socks_server_set_forward(pf_forward_manager *forward)
 {
     socks_ensure_lock();
@@ -1012,6 +1038,7 @@ void pf_socks_server_set_forward(pf_forward_manager *forward)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：将服务运行状态、配置和流量计数复制到输出结构，供界面读取。 */
 void pf_socks_server_get_status(pf_socks_status *out)
 {
     if (out == NULL)

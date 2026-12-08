@@ -10,8 +10,7 @@
 
 static HANDLE g_mutex;
 
-/* Returns 1 when this process owns the instance, 0 when another instance was
-   signalled, -1 when the mutex could not be created. */
+/* 功能：单实例检查：本进程获得实例权返回 1，已向另一实例发送唤醒消息返回 0，互斥量创建失败返回 -1。 */
 static int claim_single_instance(void)
 {
     HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\PortFwd.SingleInstance");
@@ -39,6 +38,7 @@ static int claim_single_instance(void)
     return 0;
 }
 
+/* 功能：程序入口：执行单实例检查、按 DPI 计算窗口尺寸、注册窗口类并创建主窗口，随后进入消息循环。 */
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
                     int show)
 {

@@ -72,6 +72,7 @@ int pf_forward_get_rule(pf_forward_manager *manager, unsigned index,
 unsigned pf_forward_bound_port(pf_forward_manager *manager, unsigned rule);
 /* SOCKS5 listen port, 0 when no SOCKS listener is running. */
 unsigned pf_forward_socks_port(pf_forward_manager *manager);
+/* 功能：返回当前活动的中继通道数量。 */
 unsigned pf_forward_active(pf_forward_manager *manager);
 
 /* Hands an accepted SOCKS5 client socket to the session for an SSH
@@ -96,6 +97,7 @@ int pf_forward_set_rule(pf_forward_manager *manager, unsigned rule,
    the only thread that touches libssh. */
 int pf_forward_exec(pf_forward_manager *manager, const char *command,
                     pf_ssh_exec_cb cb, void *opaque);
+/* 功能：返回底层 SSH 会话指针。 */
 pf_ssh *pf_forward_ssh(pf_forward_manager *manager);
 
 #endif

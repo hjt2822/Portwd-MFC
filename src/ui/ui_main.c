@@ -335,6 +335,7 @@ static void terminal_schedule_resize(void);
 static void terminal_choose_font(void);
 static HFONT terminal_font_get(void);
 
+/* 功能：设置矩形的左、上、右、下边界。 */
 static void rect_set(RECT *rc, int left, int top, int right, int bottom)
 {
     rc->left = left;
@@ -343,6 +344,7 @@ static void rect_set(RECT *rc, int left, int top, int right, int bottom)
     rc->bottom = bottom;
 }
 
+/* 功能：将整数限制在指定的闭区间内。 */
 static int clamp_int(int value, int low, int high)
 {
     if (value < low)
@@ -352,8 +354,7 @@ static int clamp_int(int value, int low, int high)
     return value;
 }
 
-/* Work area of the window's monitor, or of the primary monitor when no window
-   exists yet. */
+/* 功能：获取窗口所在显示器的工作区；窗口尚未创建时使用主显示器。 */
 static void work_area_for(HWND window, RECT *work)
 {
     MONITORINFO info;
@@ -371,6 +372,7 @@ static void work_area_for(HWND window, RECT *work)
              GetSystemMetrics(SM_CYSCREEN));
 }
 
+/* 功能：按 DPI 计算默认窗口矩形，并将其居中且限制在主显示器工作区内。 */
 void pf_ui_default_window_rect(UINT dpi, RECT *rc)
 {
     RECT work;
@@ -394,6 +396,7 @@ void pf_ui_default_window_rect(UINT dpi, RECT *rc)
     rc->bottom = rc->top + height;
 }
 
+/* 功能：计算窗口最小拖动尺寸，并限制为所在显示器工作区可容纳的大小。 */
 void pf_ui_min_track_size(HWND window, POINT *size)
 {
     RECT work;
@@ -409,8 +412,7 @@ void pf_ui_min_track_size(HWND window, POINT *size)
     size->y = height;
 }
 
-/* The window that is shown and hidden: the main window in the Win32 build,
-   the hosting frame when the shell runs inside the MFC frame. */
+/* 功能：获取用于显示或隐藏的外壳窗口；Win32 版本返回主窗口，嵌入 MFC 时返回宿主框架。 */
 static HWND shell_window(void)
 {
     HWND root = GetAncestor(g_window, GA_ROOT);
@@ -418,8 +420,7 @@ static HWND shell_window(void)
     return root != NULL ? root : g_window;
 }
 
-/* Creates the four paint-only panes. They are made before any real child
-   control (the SFTP panel), so those controls stay above them in z-order. */
+/* 功能：创建仅用于绘制的各窗格；须先于实际子控件（SFTP 面板）创建，确保子控件在 Z 序上位于窗格上方。 */
 static int create_panes(HWND parent)
 {
     static const wchar_t *const titles[PF_PANE_COUNT] = {
@@ -451,6 +452,7 @@ static int create_panes(HWND parent)
     return 0;
 }
 
+/* 功能：调整窗格的位置、大小和可见性，隐藏时清空其命中区域。 */
 static void move_pane(int pane, const RECT *rc, int visible)
 {
     int width = rc->right - rc->left;
@@ -467,8 +469,7 @@ static void move_pane(int pane, const RECT *rc, int visible)
     ShowWindow(g_panes[pane], visible ? SW_SHOWNA : SW_HIDE);
 }
 
-/* Rectangle of the SFTP panel in main-window coordinates. The numbers must
-   match what pf_ui_sftp_layout applies to the area it receives. */
+/* 功能：计算主窗口坐标系中的 SFTP 面板矩形；数值必须与 pf_ui_sftp_layout 对传入区域应用的布局一致。 */
 static void sftp_panel_rect(RECT *rc)
 {
     *rc = g_layout.stage;
@@ -478,8 +479,7 @@ static void sftp_panel_rect(RECT *rc)
     rc->bottom -= pf_ui_px(16);
 }
 
-/* Each column has its own paint and hit-test list. Native SFTP controls
-   occupy only the body below the right-hand tabs. */
+/* 功能：布局各自维护绘制和命中测试列表的窗格；原生 SFTP 控件仅占右侧标签页下方的正文区域。 */
 static void layout_panes(void)
 {
     RECT page = g_layout.stage;
@@ -504,8 +504,7 @@ static void layout_panes(void)
     pf_ui_sftp_layout(g_window, area, g_rule_tab == 3);
 }
 
-/* Invalidates every pane that overlaps `rc` (main-window coordinates);
-   NULL means all of them. */
+/* 功能：使与主窗口坐标矩形 rc 相交的各窗格区域失效以触发重绘；NULL 表示所有窗格。 */
 static void ui_invalidate(const RECT *rc)
 {
     for (int pane = 0; pane < PF_PANE_COUNT; pane++) {
@@ -528,6 +527,7 @@ static void ui_invalidate(const RECT *rc)
     }
 }
 
+/* 功能：根据窗口尺寸和当前页面计算各界面区域布局，并更新子窗格位置。 */
 static void layout_window(void)
 {
     int rail_w;
@@ -657,6 +657,7 @@ static void layout_window(void)
     layout_panes();
 }
 
+/* 功能：绘制卡片标题行和右侧状态徽章。 */
 static void draw_card_header(HDC dc, RECT card, const wchar_t *title,
                              const wchar_t *badge, pf_badge_kind kind,
                              int badge_w)
@@ -674,6 +675,7 @@ static void draw_card_header(HDC dc, RECT card, const wchar_t *title,
     pf_ui_badge(dc, badge_rc, badge, kind);
 }
 
+/* 功能：绘制字段标签及其右侧可选提示文字。 */
 static void draw_field_label(HDC dc, int x, int y, int right,
                              const wchar_t *label, const wchar_t *hint,
                              COLORREF hint_color)
@@ -696,11 +698,13 @@ static void draw_field_label(HDC dc, int x, int y, int right,
 /* P3 interaction helpers                                             */
 /* ------------------------------------------------------------------ */
 
+/* 功能：清空当前窗格的命中区域列表。 */
 static void hit_reset(void)
 {
     g_hit_count[g_hit_pane] = 0;
 }
 
+/* 功能：向当前窗格追加一个命中区域（行索引置为 -1）。 */
 static void hit_add(pf_hit_id id, RECT rc)
 {
     if (g_hit_count[g_hit_pane] >= PF_HITS_PER_PANE)
@@ -711,6 +715,7 @@ static void hit_add(pf_hit_id id, RECT rc)
     g_hit_count[g_hit_pane]++;
 }
 
+/* 功能：向当前窗格追加带规则行索引的命中区域。 */
 static void hit_add_row(pf_hit_id id, RECT rc, int index)
 {
     if (g_hit_count[g_hit_pane] >= PF_HITS_PER_PANE)
@@ -721,6 +726,7 @@ static void hit_add_row(pf_hit_id id, RECT rc, int index)
     g_hit_count[g_hit_pane]++;
 }
 
+/* 功能：仅当命中区域与裁剪区相交时，按可见部分添加命中区域。 */
 static void hit_add_clipped(pf_hit_id id, RECT rc, const RECT *clip)
 {
     RECT visible;
@@ -728,6 +734,7 @@ static void hit_add_clipped(pf_hit_id id, RECT rc, const RECT *clip)
         hit_add(id, visible);
 }
 
+/* 功能：从后往前查找包含坐标的命中区域，返回其 id 并输出行索引。 */
 static pf_hit_id hit_find_ex(int x, int y, int *index)
 {
     POINT pt = {x, y};
@@ -749,6 +756,7 @@ static pf_hit_id hit_find_ex(int x, int y, int *index)
     return HIT_NONE;
 }
 
+/* 功能：查找坐标处的命中 id，不关心行索引。 */
 static pf_hit_id hit_find(int x, int y)
 {
     return hit_find_ex(x, y, NULL);
@@ -760,8 +768,7 @@ static pf_hit_id hit_find(int x, int y)
 
 enum { KB_MAX_STOPS = 96 };
 
-/* Every clickable control that takes part in the Tab order. Text inputs are
-   left out: they keep their own g_focus model. */
+/* 功能：判断可点击控件是否参与按钮的 Tab 焦点顺序；文本输入框由独立的 g_focus 管理。 */
 static int kb_hit_is_stop(pf_hit_id id)
 {
     switch (id) {
@@ -811,8 +818,8 @@ static int kb_hit_is_stop(pf_hit_id id)
     }
 }
 
-/* Collects the focusable hits in paint order. Controls that repeat one id
-   per row (rule actions, log filters) are told apart by their index. */
+/* 功能：按绘制顺序收集可聚焦命中项；规则操作、日志筛选等共用 id 的控件以索引区分，
+   同 id 且同索引的重复命中项只保留一次。 */
 static int kb_stops(pf_hit *out)
 {
     int n = 0;
@@ -837,6 +844,7 @@ static int kb_stops(pf_hit *out)
     return n;
 }
 
+/* 功能：在焦点项列表中查找当前键盘焦点的位置，找不到返回 -1。 */
 static int kb_focus_locate(const pf_hit *stops, int n)
 {
     for (int i = 0; i < n; i++) {
@@ -846,8 +854,7 @@ static int kb_focus_locate(const pf_hit *stops, int n)
     return -1;
 }
 
-/* Moves the ring to the next (dir > 0) or previous button. Returns 0 when the
-   page currently offers no buttons at all. */
+/* 功能：把键盘焦点环移到下一个（dir>0）或上一个按钮；页面没有按钮时返回 0。 */
 static int kb_focus_step(int dir)
 {
     pf_hit stops[KB_MAX_STOPS];
@@ -869,8 +876,7 @@ static int kb_focus_step(int dir)
     return 1;
 }
 
-/* Focuses the first (dir > 0) or last button without looking at the current
-   one. Used when the Tab order enters the buttons from the fields. */
+/* 功能：焦点从输入框进入按钮区时，直接定位第一个（dir>0）或最后一个按钮。 */
 static int kb_focus_enter(int dir)
 {
     pf_hit stops[KB_MAX_STOPS];
@@ -889,6 +895,7 @@ static int kb_focus_enter(int dir)
     return 1;
 }
 
+/* 功能：判断当前是否应显示键盘焦点环（已用键盘导航且没有其他输入焦点）。 */
 static int kb_focus_visible(void)
 {
     return g_kb_cues && g_kb_focus != HIT_NONE && g_focus == FIELD_NONE &&
@@ -896,7 +903,7 @@ static int kb_focus_visible(void)
            g_socks_focus == SOCKS_FIELD_NONE;
 }
 
-/* Finds the rect of the focused control inside one pane's fresh hit map. */
+/* 功能：在指定窗格的新命中表中查找焦点控件的矩形，找到返回 1。 */
 static int kb_focus_rect(int pane, RECT *rc)
 {
     for (int i = 0; i < g_hit_count[pane]; i++) {
@@ -909,8 +916,7 @@ static int kb_focus_rect(int pane, RECT *rc)
     return 0;
 }
 
-/* Repaints just the rect of one control, in whichever pane owns it, so moving
-   the ring never repaints the whole shell. */
+/* 功能：只重绘指定控件的矩形，避免移动焦点环时重绘整个界面。 */
 static void kb_invalidate_hit(pf_hit_id id, int index)
 {
     if (id == HIT_NONE)
@@ -925,11 +931,13 @@ static void kb_invalidate_hit(pf_hit_id id, int index)
     }
 }
 
+/* 功能：判断命中 id 是否为连接信息输入字段。 */
 static int hit_is_field(pf_hit_id id)
 {
     return id == HIT_HOST || id == HIT_PORT || id == HIT_KEY || id == HIT_PASS;
 }
 
+/* 功能：把命中 id 转换为连接字段编号，非字段返回 FIELD_NONE。 */
 static int hit_to_field(pf_hit_id id)
 {
     switch (id) {
@@ -946,6 +954,7 @@ static int hit_to_field(pf_hit_id id)
     }
 }
 
+/* 功能：返回连接字段对应的可编辑文本缓冲区。 */
 static wchar_t *field_text(int field)
 {
     switch (field) {
@@ -962,7 +971,8 @@ static wchar_t *field_text(int field)
     }
 }
 
-/* Copy only in response to an explicit user action; never log field values. */
+/* 功能：把字段的选中内容（无选区时为全文）复制到剪贴板，成功返回 1；
+   仅响应用户明确的复制操作，不得将字段值写入日志。 */
 static int ui_copy_field(int field)
 {
     const wchar_t *text = field_text(field);
@@ -1009,6 +1019,7 @@ static int ui_copy_field(int field)
     return copied;
 }
 
+/* 功能：返回连接字段缓冲区的容量（字符数）。 */
 static size_t field_capacity(int field)
 {
     switch (field) {
@@ -1025,6 +1036,7 @@ static size_t field_capacity(int field)
     }
 }
 
+/* 功能：重置光标闪烁状态并使连接输入区域重绘。 */
 static void field_reset_blink(void)
 {
     g_caret_on = 1;
@@ -1033,6 +1045,7 @@ static void field_reset_blink(void)
     InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
+/* 功能：把光标和选区移到字段末尾，并复位水平滚动。 */
 static void field_caret_to_end(int field)
 {
     wchar_t *text = field_text(field);
@@ -1044,6 +1057,7 @@ static void field_caret_to_end(int field)
     }
 }
 
+/* 功能：返回光标前一个字符的位置，并跳过 UTF-16 代理对的一半。 */
 static int field_prev(const wchar_t *text, int pos)
 {
     if (pos > 0) {
@@ -1055,6 +1069,7 @@ static int field_prev(const wchar_t *text, int pos)
     return pos;
 }
 
+/* 功能：返回光标后一个字符的位置，并跳过完整的 UTF-16 代理对。 */
 static int field_next(const wchar_t *text, int pos)
 {
     if (text[pos]) {
@@ -1066,7 +1081,7 @@ static int field_next(const wchar_t *text, int pos)
     return pos;
 }
 
-/* Validate the entire insertion before modifying the existing selection. */
+/* 功能：先完整校验插入内容，再替换字段中的当前选区；成功返回 1。 */
 static int field_replace(int field, const wchar_t *insert, size_t count)
 {
     wchar_t *text = field_text(field);
@@ -1101,6 +1116,7 @@ static int field_replace(int field, const wchar_t *insert, size_t count)
     return 1;
 }
 
+/* 功能：从剪贴板读取 Unicode 文本并粘贴到字段，超长或非法时提示。 */
 static void ui_paste_field(int field)
 {
     /* No unbounded scans, truncation, or clipboard access outside user gestures. */
@@ -1132,6 +1148,7 @@ static void ui_paste_field(int field)
     SecureZeroMemory(paste, sizeof(paste));
 }
 
+/* 功能：全选字段内容。 */
 static void ui_select_all(int field)
 {
     g_anchor[field] = 0;
@@ -1139,6 +1156,7 @@ static void ui_select_all(int field)
     field_reset_blink();
 }
 
+/* 功能：剪切字段选区：先复制到剪贴板，再删除选中内容。 */
 static void ui_cut_field(int field)
 {
     if (ui_copy_field(field)) {
@@ -1150,6 +1168,7 @@ static void ui_cut_field(int field)
     }
 }
 
+/* 功能：把端口文本解析为 1–65535 的端口号，非法返回 0。 */
 static unsigned parse_port(void)
 {
     unsigned long value = wcstoul(g_port, NULL, 10);
@@ -1159,6 +1178,7 @@ static unsigned parse_port(void)
     return (unsigned)value;
 }
 
+/* 功能：返回 SOCKS 页面字段对应的可编辑文本缓冲区。 */
 static wchar_t *socks_field_buffer(int field)
 {
     switch (field) {
@@ -1177,6 +1197,7 @@ static wchar_t *socks_field_buffer(int field)
     }
 }
 
+/* 功能：返回 SOCKS 页面字段缓冲区的容量（字符数）。 */
 static size_t socks_field_capacity(int field)
 {
     switch (field) {
@@ -1195,6 +1216,7 @@ static size_t socks_field_capacity(int field)
     }
 }
 
+/* 功能：把 SOCKS 页面命中 id 映射为字段编号。 */
 static int socks_field_from_hit(pf_hit_id id)
 {
     switch (id) {
@@ -1213,6 +1235,7 @@ static int socks_field_from_hit(pf_hit_id id)
     }
 }
 
+/* 功能：聚焦 SOCKS 字段，并调整滚动位置使该字段可见、光标闪烁复位。 */
 static void socks_focus_field(int field)
 {
     /* Use the actual painted field geometry, including DPI rounding. */
@@ -1233,6 +1256,7 @@ static void socks_focus_field(int field)
     InvalidateRect(g_window, &g_layout.rules, FALSE);
 }
 
+/* 功能：向当前 SOCKS 字段追加一个字符（端口字段仅接受数字）。 */
 static void socks_edit_char(wchar_t ch)
 {
     wchar_t *text = socks_field_buffer(g_socks_focus);
@@ -1251,6 +1275,7 @@ static void socks_edit_char(wchar_t ch)
     socks_focus_field(g_socks_focus);
 }
 
+/* 功能：删除当前 SOCKS 字段的最后一个字符。 */
 static void socks_edit_backspace(void)
 {
     wchar_t *text = socks_field_buffer(g_socks_focus);
@@ -1265,6 +1290,7 @@ static void socks_edit_backspace(void)
     socks_focus_field(g_socks_focus);
 }
 
+/* 功能：把剪贴板文本粘贴到当前 SOCKS 字段，按字段规则过滤并截断到容量上限。 */
 static void socks_paste(void)
 {
     wchar_t *text = socks_field_buffer(g_socks_focus);
@@ -1296,6 +1322,7 @@ static void socks_paste(void)
     CloseClipboard();
 }
 
+/* 功能：按固定顺序在 SOCKS 字段间切换焦点；未启用认证时跳过用户名和密码。 */
 static void socks_focus_step(int step)
 {
     static const int order[] = {
@@ -1318,6 +1345,7 @@ static void socks_focus_step(int step)
     socks_focus_field(order[index]);
 }
 
+/* 功能：校验并应用 SOCKS5 服务配置；非法时提示并聚焦对应字段。 */
 static void socks_page_apply(void)
 {
     pf_socks_options options;
@@ -1366,6 +1394,7 @@ static void socks_page_apply(void)
     InvalidateRect(g_window, &g_layout.rules, FALSE);
 }
 
+/* 功能：从应用快照加载 SOCKS 页面各字段（含单独读取的密码）。 */
 static void socks_page_load(void)
 {
     if (pf_utf8_to_wide(g_snap.socks_server_bind, g_socks_bind,
@@ -1389,6 +1418,7 @@ static void socks_page_load(void)
                               sizeof(g_socks_password) / sizeof(g_socks_password[0]));
 }
 
+/* 功能：首次加载界面状态：连接信息、SOCKS 字段、主题以及终端字体与配色。 */
 static void ui_ensure_loaded(void)
 {
     if (g_snap_loaded)
@@ -1423,6 +1453,7 @@ static void ui_ensure_loaded(void)
     g_snap_loaded = 1;
 }
 
+/* 功能：界面准备：加载状态、计算布局并请求重绘（显示窗口前调用）。 */
 void pf_ui_prepare(void)
 {
     /* App state is ready now; do not change fonts or palette mid-paint. */
@@ -1431,6 +1462,7 @@ void pf_ui_prepare(void)
     InvalidateRect(g_window, NULL, FALSE);
 }
 
+/* 功能：把当前界面输入组装为应用层凭据结构（密码通过临时缓冲区传递）。 */
 static void build_credentials(pf_app_credentials *creds, char *password,
                               size_t password_cb)
 {
@@ -1455,6 +1487,7 @@ static void build_credentials(pf_app_credentials *creds, char *password,
     creds->terminal_scheme = g_term_scheme;
 }
 
+/* 功能：把当前设置提交给应用层保存，并擦除临时密码缓冲区。 */
 static void ui_save_settings(void)
 {
     pf_app_credentials creds;
@@ -1466,6 +1499,7 @@ static void ui_save_settings(void)
     SecureZeroMemory(password, sizeof(password));
 }
 
+/* 功能：校验连接输入后按目标（主会话 / 终端 / SFTP）提交连接请求。 */
 static void ui_connect_session(int terminal)
 {
     pf_app_credentials creds;
@@ -1506,6 +1540,7 @@ static void ui_connect_session(int terminal)
     SecureZeroMemory(password, sizeof(password));
 }
 
+/* 功能：终端页主按钮逻辑：未连接则连接，失败则先断开再重连，其他状态则断开。 */
 static void ui_terminal_primary_action(void)
 {
     if (g_snap.terminal_state == PF_APP_OFFLINE) {
@@ -1521,6 +1556,7 @@ static void ui_terminal_primary_action(void)
     }
 }
 
+/* 功能：主会话主按钮逻辑：按当前状态发起连接、重连或断开。 */
 static void ui_primary_action(void)
 {
     switch (g_snap.state) {
@@ -1541,6 +1577,7 @@ static void ui_primary_action(void)
     }
 }
 
+/* 功能：返回会话状态对应的徽章文本。 */
 static const wchar_t *state_badge_text(pf_app_state state)
 {
     switch (state) {
@@ -1558,6 +1595,7 @@ static const wchar_t *state_badge_text(pf_app_state state)
     }
 }
 
+/* 功能：返回会话状态对应的徽章样式（在线/忙碌/错误/空闲）。 */
 static pf_badge_kind state_badge_kind(pf_app_state state)
 {
     switch (state) {
@@ -1574,11 +1612,13 @@ static pf_badge_kind state_badge_kind(pf_app_state state)
     }
 }
 
+/* 功能：判断状态是否视为已连接（在线或重试中）。 */
 static int state_connected(pf_app_state state)
 {
     return state == PF_APP_ONLINE || state == PF_APP_RETRYING;
 }
 
+/* 功能：把应用层的错误详情翻译为面向用户的中文提示。 */
 static void ui_error_text(const pf_app_snapshot *snap, wchar_t *out,
                           size_t out_cch)
 {
@@ -1620,6 +1660,7 @@ static void ui_error_text(const pf_app_snapshot *snap, wchar_t *out,
     (void)detail;
 }
 
+/* 功能：把毫秒数格式化为 HH:MM:SS 文本。 */
 static void ui_duration_text(unsigned long long ms, wchar_t *out, size_t cch)
 {
     unsigned long long total = ms / 1000;
@@ -1629,6 +1670,7 @@ static void ui_duration_text(unsigned long long ms, wchar_t *out, size_t cch)
     out[cch - 1] = L'\0';
 }
 
+/* 功能：绘制密码显示/隐藏的眼睛按钮（闭眼时加一条斜线）。 */
 static void draw_eye_button(HDC dc, RECT rc, int open, int hovered)
 {
     int cx = (rc.left + rc.right) / 2;
@@ -1665,7 +1707,7 @@ static void draw_eye_button(HDC dc, RECT rc, int open, int hovered)
     }
 }
 
-/* The displayed UTF-16 string is shared by paint, hit testing and scrolling. */
+/* 功能：生成字段实际显示的 UTF-16 文本（密码隐藏时显示为圆点），供绘制、命中测试和滚动共用。 */
 static void field_display(int field, wchar_t shown[1024])
 {
     const wchar_t *text = field_text(field);
@@ -1678,6 +1720,7 @@ static void field_display(int field, wchar_t shown[1024])
     }
 }
 
+/* 功能：测量文本前 count 个字符的像素宽度。 */
 static int field_width(HDC dc, const wchar_t *shown, int count)
 {
     SIZE size = {0, 0};
@@ -1685,6 +1728,7 @@ static int field_width(HDC dc, const wchar_t *shown, int count)
     return size.cx;
 }
 
+/* 功能：由输入框外框矩形计算文本绘制区域（左右内边距）。 */
 static RECT field_text_rect(RECT input)
 {
     input.left += pf_ui_px(10);
@@ -1692,6 +1736,7 @@ static RECT field_text_rect(RECT input)
     return input;
 }
 
+/* 功能：调整字段水平滚动偏移，使光标保持在可见范围内。 */
 static void field_keep_visible(HDC dc, int field, const wchar_t *shown, RECT rc)
 {
     int x = field_width(dc, shown, g_caret[field]);
@@ -1704,6 +1749,7 @@ static void field_keep_visible(HDC dc, int field, const wchar_t *shown, RECT rc)
     if (g_field_scroll[field] < 0) g_field_scroll[field] = 0;
 }
 
+/* 功能：绘制连接输入框：底色、文本或占位提示、选区高亮和闪烁光标。 */
 static void draw_field(HDC dc, RECT input, int field, const wchar_t *placeholder)
 {
     wchar_t shown[1024];
@@ -1757,6 +1803,7 @@ static void draw_field(HDC dc, RECT input, int field, const wchar_t *placeholder
     SecureZeroMemory(shown, sizeof(shown));
 }
 
+/* 功能：根据鼠标横坐标计算字段内光标位置；extend 为真时保留选区起点。 */
 static void field_click(int field, int mouse_x, int extend)
 {
     wchar_t shown[1024];
@@ -1782,6 +1829,7 @@ static void field_click(int field, int mouse_x, int extend)
     field_reset_blink();
 }
 
+/* 功能：返回控件当前的交互状态：按下、悬停或普通。 */
 static pf_part_state control_part(pf_hit_id id)
 {
     if (g_pressed == id)
@@ -1791,6 +1839,7 @@ static pf_part_state control_part(pf_hit_id id)
     return PF_PART_NORMAL;
 }
 
+/* 功能：打开文件对话框选择私钥文件，并把结果填入密钥字段。 */
 static void ui_browse_key(void)
 {
     OPENFILENAMEW ofn;
@@ -1814,8 +1863,7 @@ static void ui_browse_key(void)
     InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
-/* Tab order: the connection fields, then the session details, then every
-   button on the visible page. dir < 0 walks backwards. */
+/* 功能：移动键盘焦点：连接字段 → 会话详情 → 当前可见页面的按钮；dir<0 表示反向。 */
 static void ui_focus_move(int dir)
 {
     pf_hit_id old_stop = g_kb_focus;
@@ -1872,6 +1920,7 @@ static void ui_focus_move(int dir)
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
+/* 功能：处理连接字段的字符输入，并合并 UTF-16 代理对。 */
 static void ui_edit_char(wchar_t ch)
 {
     wchar_t insert[2];
@@ -1891,6 +1940,7 @@ static void ui_edit_char(wchar_t ch)
     }
 }
 
+/* 功能：处理编辑键：删除、方向键、Home/End；按 Shift 时保留选区。 */
 static void ui_edit_key(int key)
 {
     wchar_t *text = field_text(g_focus);
@@ -1924,6 +1974,7 @@ static void ui_edit_key(int key)
     field_reset_blink();
 }
 
+/* 功能：终端键盘输出回调：把输入的字节交给 SSH shell，队列满时记录警告。 */
 static void ui_terminal_output(const char *bytes, size_t length, void *opaque)
 {
     (void)opaque;
@@ -1932,6 +1983,7 @@ static void ui_terminal_output(const char *bytes, size_t length, void *opaque)
         pf_log_write(PF_LOG_WARN, "终端输入未能提交（队列已满）");
 }
 
+/* 功能：终端对象尚未创建时，按当前行列数（默认 80×24）创建。 */
 static void ui_terminal_ensure(void)
 {
     if (g_terminal == NULL)
@@ -1942,6 +1994,7 @@ static void ui_terminal_ensure(void)
 
 static void ui_terminal_follow_input(void);
 
+/* 功能：清除终端选区，并在没有其他拖动/按下操作时释放鼠标捕获。 */
 static void ui_terminal_clear_selection(void)
 {
     g_term_selecting = g_term_selected = 0;
@@ -1949,6 +2002,7 @@ static void ui_terminal_clear_selection(void)
         ReleaseCapture();
 }
 
+/* 功能：计算当前终端视图首行在回滚缓冲区中的绝对行号。 */
 static int ui_terminal_view_start(const pf_terminal_info *info)
 {
     int history = pf_terminal_scrollback_count(g_terminal);
@@ -1958,6 +2012,7 @@ static int ui_terminal_view_start(const pf_terminal_info *info)
     return start > 0 ? start : 0;
 }
 
+/* 功能：把窗口坐标换算为终端绝对行列坐标，并限制在可视区域内。 */
 static void ui_terminal_selection_point(int x, int y, int *row, int *col)
 {
     pf_terminal_info info;
@@ -1974,6 +2029,7 @@ static void ui_terminal_selection_point(int x, int y, int *row, int *col)
     *col = c;
 }
 
+/* 功能：判断给定单元格是否落在终端选区内。 */
 static int ui_terminal_cell_selected(int row, int col)
 {
     int a = g_term_anchor_row * 300 + g_term_anchor_col;
@@ -1982,6 +2038,7 @@ static int ui_terminal_cell_selected(int row, int col)
     return g_term_selected && p >= (a < b ? a : b) && p <= (a > b ? a : b);
 }
 
+/* 功能：把终端选区内容复制到剪贴板，成功返回 0。 */
 static int ui_terminal_copy_selected(void)
 {
     if (!g_term_selected) { MessageBeep(MB_ICONINFORMATION); return -1; }
@@ -2012,6 +2069,7 @@ static int ui_terminal_copy_selected(void)
     return rc;
 }
 
+/* 功能：把剪贴板文本规范化为终端输入，并以括号粘贴方式发送；超限时提示。 */
 static void ui_terminal_paste_clipboard(void)
 {
     HANDLE handle;
@@ -2061,6 +2119,7 @@ static void ui_terminal_paste_clipboard(void)
     if (error) MessageBoxW(g_window, error, L"终端粘贴", MB_OK | MB_ICONWARNING);
 }
 
+/* 功能：回到终端底部（跟随新输出）并显示光标。 */
 static void ui_terminal_follow_input(void)
 {
     if (g_term_scroll != 0) {
@@ -2071,9 +2130,9 @@ static void ui_terminal_follow_input(void)
     g_term_cursor_on = 1;
 }
 
-/* Explicit opt-in only: never send commands on connect or write shell rc files.
- * Keep this one line below both the SSH input and canonical TTY line limits.
- * The dialog is the prompt/shell guard; terminal output cannot prove readiness. */
+/* 功能：经用户明确确认后，向当前 shell 发送一条仅作用于本次会话的 ls 配色命令。
+   不在连接时自动发送，也不写入 shell 启动配置；单行长度须低于 SSH 输入及规范 TTY 行长度限制。
+   依靠确认对话框检查用户是否位于 shell 提示符，不能仅凭终端输出判定 shell 已就绪。 */
 static void ui_terminal_init_colors(void)
 {
     static const char command[] =
@@ -2119,6 +2178,7 @@ static void ui_terminal_init_colors(void)
     InvalidateRect(g_window, &g_layout.rules_body, FALSE);
 }
 
+/* 功能：把按键和修饰键转换为终端转义序列发送。 */
 static void ui_terminal_send_key(WPARAM key)
 {
     VTermKey vkey;
@@ -2158,6 +2218,7 @@ static void ui_terminal_send_key(WPARAM key)
     }
 }
 
+/* 功能：切换布尔设置（开机自启/最小化到托盘/自动重连/主题）并保存配置。 */
 static void ui_toggle_setting(pf_hit_id id)
 {
     switch (id) {
@@ -2193,6 +2254,7 @@ static void ui_toggle_setting(pf_hit_id id)
 /* Settings workspace page                                           */
 /* ------------------------------------------------------------------ */
 
+/* 功能：计算设置页第 index 行开关行的矩形。 */
 static void settings_row_rect(int index, RECT *rc)
 {
     RECT client;
@@ -2208,6 +2270,7 @@ static void settings_row_rect(int index, RECT *rc)
     rect_set(rc, x, y, right, y + pf_ui_px(54));
 }
 
+/* 功能：绘制设置页：标题和三个带开关的行为选项。 */
 static void settings_draw(HDC dc)
 {
     RECT client;
@@ -2251,11 +2314,13 @@ static void settings_draw(HDC dc)
     }
 }
 
+/* 功能：判断应用会话是否在线（含重试中）。 */
 static int app_online(void)
 {
     return g_snap.state == PF_APP_ONLINE || g_snap.state == PF_APP_RETRYING;
 }
 
+/* 功能：统计指定种类（远程转发/本地转发/SOCKS）的规则数量。 */
 static int rule_kind_count(pf_rule_kind kind)
 {
     int count = 0;
@@ -2267,11 +2332,13 @@ static int rule_kind_count(pf_rule_kind kind)
     return count;
 }
 
+/* 功能：判断当前是否处于转发的“本地→远程”子页。 */
 static int forward_local_page(void)
 {
     return g_rule_tab == 0 && g_forward_dir != 0;
 }
 
+/* 功能：返回当前规则页按标签过滤后的规则数量。 */
 static int rule_filtered_count(void)
 {
     if (g_rule_tab == 2 || g_rule_tab == 4)
@@ -2282,7 +2349,7 @@ static int rule_filtered_count(void)
                                                 : PF_RULE_FORWARD);
 }
 
-/* Visible (filtered) index -> full rule index. */
+/* 功能：把过滤后（可见）的索引转换为完整规则索引。 */
 static int rule_filtered_index(int visible)
 {
     pf_rule_kind kind = g_rule_tab == 1
@@ -2303,6 +2370,7 @@ static int rule_filtered_index(int visible)
     return -1;
 }
 
+/* 功能：把字节数格式化为带单位的可读文本（B / KiB / MiB / GiB）。 */
 static void format_bytes(unsigned long long bytes, wchar_t *dst, size_t cch)
 {
     if (bytes < 1024)
@@ -2328,6 +2396,7 @@ typedef struct {
     int visible;
 } rule_view;
 
+/* 功能：计算规则列表的视图区域、行高和可见行数，并修正滚动偏移。 */
 static rule_view rule_view_calc(void)
 {
     rule_view view;
@@ -2362,7 +2431,7 @@ static rule_view rule_view_calc(void)
     return view;
 }
 
-/* Full rule index under a client-space y coordinate, or -1. */
+/* 功能：返回客户区纵坐标 y 下对应的完整规则索引，没有则返回 -1。 */
 static int rule_row_at(int y)
 {
     rule_view view = rule_view_calc();
@@ -2381,6 +2450,7 @@ static int rule_row_at(int y)
     return rule_filtered_index(slot);
 }
 
+/* 功能：计算规则行各列（状态、模式、类型、活动数、流量、操作）的 x 坐标。 */
 static void rule_columns(RECT body, int socks, int *x)
 {
     int status = pf_ui_px(90);
@@ -2412,6 +2482,7 @@ static void rule_columns(RECT body, int socks, int *x)
     }
 }
 
+/* 功能：根据会话和规则状态生成规则行的状态文本与徽章样式。 */
 static void rule_row_state(const pf_app_rule *row, const wchar_t **label,
                            pf_badge_kind *kind)
 {
@@ -2431,6 +2502,7 @@ static void rule_row_state(const pf_app_rule *row, const wchar_t **label,
     }
 }
 
+/* 功能：绘制规则类型标签（SOCKS5 / 本地转发 / TCP 转发）。 */
 static void draw_mode_chip(HDC dc, RECT cell, int mode, int dim)
 {
     RECT chip = cell;
@@ -2461,6 +2533,7 @@ static void draw_mode_chip(HDC dc, RECT cell, int mode, int dim)
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* 功能：记录规则命令提交结果；成功时进入等待应用状态。 */
 static void rule_command_sent(int rc)
 {
     if (rc != 0) {
@@ -2473,6 +2546,7 @@ static void rule_command_sent(int rc)
     g_rule_pending_ms = GetTickCount64();
 }
 
+/* 功能：启停指定规则；未连接或已有待处理命令时拒绝执行。 */
 static void ui_rule_toggle(int index, int enabled)
 {
     if (g_rule_pending || index < 0 || index >= g_snap.rule_total)
@@ -2485,6 +2559,7 @@ static void ui_rule_toggle(int index, int enabled)
     InvalidateRect(g_window, &g_layout.rules, FALSE);
 }
 
+/* 功能：隐藏撤销提示浮窗并停止其计时器。 */
 static void toast_hide(void)
 {
     if (g_toast_window != NULL) {
@@ -2493,6 +2568,7 @@ static void toast_hide(void)
     }
 }
 
+/* 功能：按需注册浮窗类并创建撤销提示窗口。 */
 static void toast_ensure(void)
 {
     if (g_toast_window != NULL)
@@ -2506,6 +2582,7 @@ static void toast_ensure(void)
                                      NULL);
 }
 
+/* 功能：在窗口右下角显示撤销提示，保存撤销所需的规则快照并启动自动关闭计时。 */
 static void toast_show(const wchar_t *text, int has_undo, int index,
                        const pf_rule *rule, int enabled)
 {
@@ -2540,6 +2617,7 @@ static void toast_show(const wchar_t *text, int has_undo, int index,
     InvalidateRect(g_toast_window, NULL, FALSE);
 }
 
+/* 功能：删除指定规则，并显示带“撤销”的提示浮窗。 */
 static void ui_rule_delete(int index)
 {
     pf_app_rule row;
@@ -2572,6 +2650,7 @@ static void ui_rule_delete(int index)
     InvalidateRect(g_window, &g_layout.rules, FALSE);
 }
 
+/* 功能：批量启动或停止全部规则；未连接或已有待处理命令时拒绝执行。 */
 static void ui_rule_set_all(int enabled)
 {
     if (g_rule_pending)
@@ -2614,6 +2693,7 @@ typedef struct {
     RECT submit;
 } rule_dialog_layout;
 
+/* 功能：按需注册弹窗窗口类；已注册过时直接返回成功。 */
 static int ensure_popup_class(const wchar_t *name, WNDPROC proc, int *flag)
 {
     WNDCLASSEXW wc;
@@ -2634,11 +2714,13 @@ static int ensure_popup_class(const wchar_t *name, WNDPROC proc, int *flag)
     return 1;
 }
 
+/* 功能：清空规则对话框的命中区域列表。 */
 static void dlg_hit_reset(void)
 {
     g_rule_dlg_hit_count = 0;
 }
 
+/* 功能：向规则对话框命中列表添加一个区域（可带行索引）。 */
 static void dlg_hit_add(int id, RECT rc, int index)
 {
     if (g_rule_dlg_hit_count >=
@@ -2650,6 +2732,7 @@ static void dlg_hit_add(int id, RECT rc, int index)
     g_rule_dlg_hit_count++;
 }
 
+/* 功能：在规则对话框中查找坐标命中的控件 id 并输出行索引。 */
 static int dlg_hit_find(int x, int y, int *index)
 {
     for (int i = g_rule_dlg_hit_count - 1; i >= 0; i--) {
@@ -2667,6 +2750,7 @@ static int dlg_hit_find(int x, int y, int *index)
     return DLG_HIT_NONE;
 }
 
+/* 功能：按对话框客户区尺寸和当前规则类型计算各控件矩形。 */
 static rule_dialog_layout dlg_layout(HWND window)
 {
     rule_dialog_layout out;
@@ -2740,11 +2824,13 @@ static rule_dialog_layout dlg_layout(HWND window)
     return out;
 }
 
+/* 功能：判断规则对话框当前是否处于“本地→远程”模式。 */
 static int dlg_local_page(void)
 {
     return g_rule_tab == 0 && g_forward_dir != 0;
 }
 
+/* 功能：返回对话框字段编号对应的文本缓冲区。 */
 static wchar_t *dlg_field_text(int field)
 {
     if (g_rule_tab == 1)
@@ -2757,6 +2843,7 @@ static wchar_t *dlg_field_text(int field)
     return field == 0 ? g_rule_dlg_remote : g_rule_dlg_local;
 }
 
+/* 功能：返回对话框字段编号对应的光标位置指针。 */
 static int *dlg_field_caret(int field)
 {
     if (g_rule_tab == 1)
@@ -2768,6 +2855,7 @@ static int *dlg_field_caret(int field)
     return &g_rule_dlg_caret[2];
 }
 
+/* 功能：返回对话框当前模式的焦点字段编号，并做范围限制。 */
 static int dlg_active_field(void)
 {
     if (g_rule_tab == 1)
@@ -2781,7 +2869,7 @@ static int dlg_active_field(void)
     return g_rule_dialog_focus;
 }
 
-/* Field index used by a click, independent of the per-mode storage slots. */
+/* 功能：把对话框点击的命中 id 转换为与模式无关的字段编号。 */
 static int dlg_click_field(int id)
 {
     if (g_rule_tab == 1)
@@ -2795,6 +2883,7 @@ static int dlg_click_field(int id)
     return -1;
 }
 
+/* 功能：设置对话框错误提示文本并重绘。 */
 static void dlg_set_error(const wchar_t *text)
 {
     wcsncpy(g_rule_dlg_error, text, 159);
@@ -2802,6 +2891,7 @@ static void dlg_set_error(const wchar_t *text)
     InvalidateRect(g_rule_dialog, NULL, FALSE);
 }
 
+/* 功能：清除对话框错误提示（有提示时才重绘）。 */
 static void dlg_clear_error(void)
 {
     if (g_rule_dlg_error[0] != L'\0') {
@@ -2810,6 +2900,7 @@ static void dlg_clear_error(void)
     }
 }
 
+/* 功能：绘制规则对话框的输入框：底色、文本/占位提示和闪烁光标。 */
 static void dlg_draw_field(HDC dc, RECT rc, const wchar_t *text, int focused,
                            const wchar_t *placeholder)
 {
@@ -2851,6 +2942,7 @@ static void dlg_draw_field(HDC dc, RECT rc, const wchar_t *text, int focused,
     }
 }
 
+/* 功能：绘制常用端口预设按钮。 */
 static void dlg_draw_preset(HDC dc, RECT rc, const wchar_t *text,
                             int hovered)
 {
@@ -2861,6 +2953,7 @@ static void dlg_draw_preset(HDC dc, RECT rc, const wchar_t *text,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* 功能：绘制整个规则对话框（标题、字段、预设、预览、错误提示和按钮）并重建命中表。 */
 static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
 {
     static const wchar_t *preset_r[5] = {L"443", L"8080", L"53", L"80",
@@ -3055,6 +3148,7 @@ static void rule_dialog_paint(HWND window, HDC hdc, RECT client)
     pf_ui_buffer_end(&buffer, &client);
 }
 
+/* 功能：把对话框中的端口文本解析为 1–65535，失败返回 -1。 */
 static int dlg_parse_port(const wchar_t *text, unsigned short *out)
 {
     wchar_t *end = NULL;
@@ -3071,6 +3165,7 @@ static int dlg_parse_port(const wchar_t *text, unsigned short *out)
     return 0;
 }
 
+/* 功能：校验并提交新建/编辑规则请求（端口范围、重复端口、目标主机等）。 */
 static void rule_dialog_submit(void)
 {
     unsigned short remote = 0;
@@ -3162,6 +3257,7 @@ static void rule_dialog_submit(void)
                0, 0, NULL, 0);
 }
 
+/* 功能：向对话框当前字段插入一个字符（按字段类型过滤并更新光标）。 */
 static void rule_dialog_accept_char(wchar_t ch)
 {
     int field = dlg_active_field();
@@ -3186,6 +3282,7 @@ static void rule_dialog_accept_char(wchar_t ch)
     InvalidateRect(g_rule_dialog, NULL, FALSE);
 }
 
+/* 功能：处理对话框按键：Esc 关闭、Enter 提交、Tab 切字段以及编辑键。 */
 static void rule_dialog_key(int vk)
 {
     int field = dlg_active_field();
@@ -3241,6 +3338,7 @@ static void rule_dialog_key(int vk)
     InvalidateRect(g_rule_dialog, NULL, FALSE);
 }
 
+/* 功能：处理对话框点击：关闭/取消、聚焦字段、填入端口预设或提交。 */
 static void rule_dialog_click(int id, int index)
 {
     switch (id) {
@@ -3285,6 +3383,7 @@ static void rule_dialog_click(int id, int index)
     }
 }
 
+/* 功能：规则对话框窗口过程：绘制、鼠标/键盘输入、光标闪烁计时和销毁清理。 */
 static LRESULT CALLBACK rule_dialog_proc(HWND window, UINT message,
                                          WPARAM wparam, LPARAM lparam)
 {
@@ -3395,6 +3494,7 @@ static LRESULT CALLBACK rule_dialog_proc(HWND window, UINT message,
     }
 }
 
+/* 功能：打开规则对话框（新建或编辑）并运行模态消息循环，关闭后恢复主窗口。 */
 static void ui_rule_dialog_open(int edit_index)
 {
     RECT main_rc;
@@ -3482,6 +3582,7 @@ static void ui_rule_dialog_open(int edit_index)
     InvalidateRect(g_window, NULL, FALSE);
 }
 
+/* 功能：计算撤销提示浮窗中“撤销”按钮的矩形。 */
 static RECT toast_undo_rect(void)
 {
     RECT client;
@@ -3494,6 +3595,7 @@ static RECT toast_undo_rect(void)
     return rc;
 }
 
+/* 功能：撤销提示浮窗的窗口过程：绘制提示和“撤销”按钮，处理悬停、点击与自动隐藏定时器。 */
 static LRESULT CALLBACK toast_window_proc(HWND window, UINT message,
                                           WPARAM wparam, LPARAM lparam)
 {
@@ -3613,11 +3715,13 @@ static LRESULT CALLBACK toast_window_proc(HWND window, UINT message,
 /* Rule context menu                                                */
 /* ---------------------------------------------------------------- */
 
+/* 功能：返回上下文菜单每一项的高度（物理像素）。 */
 static int menu_item_height(void)
 {
     return pf_ui_px(34);
 }
 
+/* 功能：计算上下文菜单第 item 项的客户区矩形。 */
 static RECT menu_item_rect(int item)
 {
     RECT client;
@@ -3631,8 +3735,8 @@ static RECT menu_item_rect(int item)
     return rc;
 }
 
-/* Full item index under a client point, or -1. Uses the mouse position carry
-   by the button messages so activation does not depend on hover tracking. */
+/* 功能：返回客户区坐标下的菜单项索引（未命中返回 -1）；直接使用按键消息携带的坐标，
+   使激活不依赖悬停跟踪。 */
 static int menu_item_at(int x, int y)
 {
     POINT pt;
@@ -3648,12 +3752,14 @@ static int menu_item_at(int x, int y)
     return -1;
 }
 
+/* 功能：隐藏规则上下文菜单（若已创建）。 */
 static void menu_hide(void)
 {
     if (g_menu_window != NULL)
         ShowWindow(g_menu_window, SW_HIDE);
 }
 
+/* 功能：按需创建规则上下文菜单弹窗（工具窗口、圆角区域）并保存窗口句柄。 */
 static void menu_ensure(void)
 {
     HRGN region;
@@ -3673,6 +3779,7 @@ static void menu_ensure(void)
     SetWindowRgn(g_menu_window, region, TRUE);
 }
 
+/* 功能：在指定屏幕坐标打开规则上下文菜单，并调整位置避免超出显示器工作区。 */
 static void menu_open(int row, int screen_x, int screen_y)
 {
     RECT work;
@@ -3710,6 +3817,7 @@ static void menu_open(int row, int screen_x, int screen_y)
     InvalidateRect(g_menu_window, NULL, FALSE);
 }
 
+/* 功能：执行上下文菜单项对应的操作：启用/停止规则、删除规则或编辑规则。 */
 static void menu_activate(int item)
 {
     int row = g_menu_row;
@@ -3726,6 +3834,7 @@ static void menu_activate(int item)
         ui_rule_dialog_open(row);
 }
 
+/* 功能：规则上下文菜单的窗口过程：绘制三个菜单项并处理悬停、按下与选择。 */
 static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
                                          WPARAM wparam, LPARAM lparam)
 {
@@ -3849,6 +3958,7 @@ static int g_close_pressed = CLOSE_HIT_NONE;
 static int g_close_result;
 static int g_close_online;
 
+/* 功能：计算退出确认对话框第 item 个按钮的矩形。 */
 static RECT close_button_rect(int item)
 {
     RECT client;
@@ -3865,6 +3975,7 @@ static RECT close_button_rect(int item)
     return client;
 }
 
+/* 功能：把客户区坐标转换为退出确认按钮索引，未命中返回 CLOSE_HIT_NONE。 */
 static int close_button_at(int x, int y)
 {
     POINT pt = {x, y};
@@ -3878,6 +3989,7 @@ static int close_button_at(int x, int y)
     return CLOSE_HIT_NONE;
 }
 
+/* 功能：退出确认对话框的窗口过程：绘制提示与三个按钮，处理点击和 Esc 取消。 */
 static LRESULT CALLBACK close_window_proc(HWND window, UINT message,
                                           WPARAM wparam, LPARAM lparam)
 {
@@ -3984,7 +4096,8 @@ static LRESULT CALLBACK close_window_proc(HWND window, UINT message,
     }
 }
 
-/* Modal: 0 cancel, 1 minimize to tray, 2 quit. */
+/* 功能：以模态方式显示退出确认对话框，返回 CLOSE_HIT_TRAY、CLOSE_HIT_QUIT 或
+   CLOSE_HIT_CANCEL；窗口已存在或创建失败时返回 0。 */
 static int close_confirm(HWND owner)
 {
     MSG msg;
@@ -4044,6 +4157,7 @@ static int close_confirm(HWND owner)
     return g_close_result;
 }
 
+/* 功能：执行一次点击释放动作：根据命中的控件切换页签/开关、发起连接或打开对话框等。 */
 static void ui_click_release(pf_hit_id id)
 {
     switch (id) {
@@ -4217,6 +4331,7 @@ static void ui_click_release(pf_hit_id id)
     InvalidateRect(g_window, NULL, FALSE);
 }
 
+/* 功能：判断命中项是否属于规则/设置页区域（用于决定重绘区域）。 */
 static int hit_in_rules(pf_hit_id id)
 {
     return id == HIT_RULE_TAB_FORWARD || id == HIT_RULE_TAB_LOCAL ||
@@ -4236,15 +4351,15 @@ static int hit_in_rules(pf_hit_id id)
            (id >= HIT_SET_AUTOSTART && id <= HIT_SET_THEME2);
 }
 
+/* 功能：判断命中项是否属于日志控制栏区域（用于决定重绘区域）。 */
 static int hit_in_console(pf_hit_id id)
 {
     return id == HIT_LOG_FILTER || id == HIT_LOG_AUTOSCROLL ||
            id == HIT_LOG_CLEAR || id == HIT_LOG_COPY;
 }
 
-/* Invalidates the region that owns the hover state of `id`. The page tab
-   strip is not part of g_layout.rules, so page tabs and rule tabs need
-   different regions even though both are tabs. */
+/* 功能：使拥有该命中项悬停状态的区域失效以便重绘。页签栏不在 g_layout.rules 内，
+   因此页签和规则页签虽同为页签却使用不同区域。 */
 static void hover_invalidate(pf_hit_id id)
 {
     if (id == HIT_NONE)
@@ -4264,7 +4379,7 @@ static void hover_invalidate(pf_hit_id id)
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
-/* Runs the focused button through the same path as a mouse click. */
+/* 功能：让键盘焦点所在的按钮走与鼠标点击相同的处理路径。 */
 static void ui_kb_activate(void)
 {
     if (!kb_focus_visible())
@@ -4273,6 +4388,7 @@ static void ui_kb_activate(void)
     ui_click_release(g_kb_focus);
 }
 
+/* 功能：把终端回滚位置设为指定偏移（限制在有效范围内）并重绘终端区域。 */
 static void ui_terminal_scroll_to(int offset)
 {
     pf_terminal_info info;
@@ -4286,6 +4402,7 @@ static void ui_terminal_scroll_to(int offset)
     InvalidateRect(g_window, &g_layout.rules_body, FALSE);
 }
 
+/* 功能：处理主窗口鼠标按下：识别会话面板、滚动条、输入框或终端区域，开始拖动或选择。 */
 static void ui_mouse_down(int x, int y)
 {
     pf_hit_id id;
@@ -4458,6 +4575,7 @@ static void ui_mouse_down(int x, int y)
         SetCapture(g_window);
 }
 
+/* 功能：处理主窗口鼠标释放：结束拖动/选择，若在同一控件上释放则触发点击动作。 */
 static void ui_mouse_up(int x, int y)
 {
     pf_hit_id id = hit_find(x, y);
@@ -4485,6 +4603,7 @@ static void ui_mouse_up(int x, int y)
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
 
+/* 功能：定时轮询应用快照并刷新界面：同步会话/规则/SOCKS 状态、采样速率并更新托盘。 */
 static void ui_poll(void)
 {
     pf_app_snapshot next;
@@ -4683,8 +4802,8 @@ static void ui_poll(void)
         ui_invalidate(&g_layout.session_details);
 }
 
-/* Measure and paint with the same glyph wrapping. Content height must not
-   depend on the viewport, otherwise a short rail silently loses the suffix. */
+/* 功能：按相同的字符换行规则测量或绘制会话值文本，返回内容底部的纵坐标。
+   内容高度不依赖视口高度，避免较矮的侧栏丢失后续文本。 */
 static int session_value_layout(HDC dc, wchar_t *text, RECT bounds, int paint)
 {
     int offset = 0, length = (int)wcslen(text);
@@ -4718,6 +4837,8 @@ static int session_value_layout(HDC dc, wchar_t *text, RECT bounds, int paint)
     return y;
 }
 
+/* 功能：测量或绘制会话详情各行（认证方式、加密算法、密钥交换、保活间隔、主机密钥指纹），
+   返回内容总高度。 */
 static int session_details_layout(HDC dc, RECT body, int paint)
 {
     const wchar_t *labels[] = {L"认证方式", L"加密算法", L"密钥交换", L"保活间隔"};
@@ -4746,6 +4867,7 @@ static int session_details_layout(HDC dc, RECT body, int paint)
     return session_value_layout(dc, text, value, paint) - body.top;
 }
 
+/* 功能：绘制“会话详情”卡片，测量内容高度，内容超出可视区域时提供滚动条。 */
 static void draw_session_details(HDC dc)
 {
     RECT card = g_layout.session_details;
@@ -4806,8 +4928,8 @@ static void draw_session_details(HDC dc)
         pf_ui_round(dc, card, pf_theme_cur.radius_card, PF_COLOR_NONE, pf_theme_cur.lime);
 }
 
-/* Cells of the rail theme picker. Mirrors the inner geometry of
-   pf_ui_segment() so hit testing lands exactly on the chips. */
+/* 功能：计算侧栏主题选择器第 index 个选项的矩形；几何与 pf_ui_segment 内部一致，
+   保证命中测试精确落在色块上。 */
 static void rail_theme_cell_rect(const RECT *seg, int index, RECT *rc)
 {
     int inset = pf_ui_px(3);
@@ -4820,6 +4942,7 @@ static void rail_theme_cell_rect(const RECT *seg, int index, RECT *rc)
     rc->bottom = seg->bottom - inset;
 }
 
+/* 功能：绘制左侧“连接配置”页：服务器地址/端口、认证方式、私钥或密码、连接按钮及主题选择器。 */
 static void draw_connection_page(HDC dc)
 {
     RECT card = g_layout.rail_card1;
@@ -4966,6 +5089,8 @@ static void draw_connection_page(HDC dc)
     }
 }
 
+/* 功能：绘制顶部工作区页签（转发规则、终端、文件传输、运行日志、SOCKS5 服务、设置），
+   并登记各页签的命中区域。 */
 static void draw_workspace_tabs(HDC dc)
 {
     static const wchar_t *const labels[] = {
@@ -4993,6 +5118,7 @@ static void draw_workspace_tabs(HDC dc)
     }
 }
 
+/* 功能：把字节速率格式化为 B/s、KB/s 或 MB/s 文本。 */
 static void ui_rate_text(unsigned bps, wchar_t *out, size_t cch)
 {
     if (bps >= 1000000u)
@@ -5004,9 +5130,8 @@ static void ui_rate_text(unsigned bps, wchar_t *out, size_t cch)
     out[cch - 1] = L'\0';
 }
 
-/* 40 one-second samples, oldest first. Values are relative to the window peak.
-   An all-zero window draws nothing: a flat baseline under the value reads as
-   an accidental underline. */
+/* 功能：按从旧到新的顺序绘制最近 40 个一秒速率采样，以采样窗口峰值缩放；
+   全为零时不绘制，避免看起来像一条多余的下划线。 */
 static void draw_sparkline(HDC dc, RECT rc)
 {
     unsigned peak = 0;
@@ -5042,6 +5167,7 @@ static void draw_sparkline(HDC dc, RECT rc)
     DeleteObject(pen);
 }
 
+/* 功能：绘制统计列中的标签和数值（small_value 控制数值字号）。 */
 static void draw_stat(HDC dc, RECT column, const wchar_t *label,
                       const wchar_t *value, int small_value)
 {
@@ -5061,6 +5187,7 @@ static void draw_stat(HDC dc, RECT column, const wchar_t *label,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* 功能：绘制顶部状态卡片：状态圆点、连接标题与地址、会话统计以及“全部启动/全部停止”按钮。 */
 static void draw_hero(HDC dc)
 {
     RECT ring;
@@ -5219,6 +5346,7 @@ static void draw_hero(HDC dc)
     }
 }
 
+/* 功能：根据按下/悬停的行索引返回规则行内控件（开关、删除按钮）的绘制状态。 */
 static pf_part_state rule_part(pf_hit_id id, int index)
 {
     if (g_pressed == id && g_click_index == index)
@@ -5228,6 +5356,7 @@ static pf_part_state rule_part(pf_hit_id id, int index)
     return PF_PART_NORMAL;
 }
 
+/* 功能：绘制规则表中的端口号及其下方的小字说明（dim 为真时使用弱化颜色）。 */
 static void draw_rule_port(HDC dc, RECT cell, unsigned port, const wchar_t *sub,
                            int dim)
 {
@@ -5276,12 +5405,14 @@ static const terminal_scheme g_term_schemes[2] = {
 #define PF_TERM_BG (g_term_schemes[g_term_scheme].background)
 #define PF_TERM_FG (g_term_schemes[g_term_scheme].foreground)
 
+/* 功能：按高亮语义角色返回当前终端配色方案中对应的颜色。 */
 static COLORREF term_highlight_color(pf_highlight_role role)
 {
     static const unsigned indices[PF_HL_COUNT] = {7, 4, 2, 6, 1, 3, 2};
     return g_term_schemes[g_term_scheme].ansi[indices[role]];
 }
 
+/* 功能：把 libvterm 颜色（默认色、索引色或 RGB）转换为当前配色方案下的 COLORREF。 */
 static COLORREF term_color(VTermColor color, int foreground)
 {
     if (color.type & VTERM_COLOR_DEFAULT_MASK)
@@ -5302,6 +5433,7 @@ static COLORREF term_color(VTermColor color, int foreground)
     return RGB(color.rgb.red, color.rgb.green, color.rgb.blue);
 }
 
+/* 功能：按当前 DPI 延迟创建终端字体，失败时返回主题的备用等宽字体。 */
 static HFONT terminal_font_get(void)
 {
     if (g_term_font == NULL) {
@@ -5314,6 +5446,7 @@ static HFONT terminal_font_get(void)
     return g_term_font != NULL ? g_term_font : pf_theme_cur.mono_small;
 }
 
+/* 功能：打开等宽字体选择对话框，应用并保存终端字体设置，重新计算终端尺寸。 */
 static void terminal_choose_font(void)
 {
     CHOOSEFONTW choose;
@@ -5366,6 +5499,7 @@ static void terminal_choose_font(void)
     InvalidateRect(g_window, &g_layout.rules_body, FALSE);
 }
 
+/* 功能：按可用区域及字体度量调整本地终端行列数，并延迟发送远端 PTY 尺寸更新。 */
 static void terminal_schedule_resize(void)
 {
     RECT out = g_layout.rules_body;
@@ -5405,6 +5539,7 @@ static void terminal_schedule_resize(void)
     g_term_resize_at = GetTickCount64() + 150;
 }
 
+/* 功能：绘制远程终端区域：单元格文本与颜色、选区、滚动条和光标，并记录命中区域与字符尺寸。 */
 static void draw_terminal(HDC dc)
 {
     RECT out = g_layout.rules_body;
@@ -5580,6 +5715,7 @@ static void draw_terminal(HDC dc)
     SelectObject(dc, old_font);
 }
 
+/* 功能：绘制规则列表页：页签、表头、规则行、空状态、滚动条以及终端页的工具栏。 */
 static void draw_rules(HDC dc)
 {
     static const wchar_t *const headers_forward[7] = {
@@ -6006,6 +6142,7 @@ static void draw_rules(HDC dc)
     }
 }
 
+/* 功能：根据日志级别选择普通、警告或错误文本颜色。 */
 static COLORREF log_color(int level)
 {
     if (level >= PF_LOG_ERROR)
@@ -6015,9 +6152,8 @@ static COLORREF log_color(int level)
     return pf_theme_cur.log_text;
 }
 
-/* The core logger carries only levels, so the console derives its filter
-   buckets from the text. Warnings and errors land in "错误"; connection and
-   rule markers follow. Unmatched lines only appear under "全部". */
+/* 功能：核心日志只携带级别，因此根据级别和文本推断筛选分类；警告和错误归入“错误”，
+   其余按连接或规则关键字分类，未匹配的记录只在“全部”中显示。 */
 static int log_category(int level, const wchar_t *text)
 {
     if (level >= PF_LOG_WARN)
@@ -6032,6 +6168,7 @@ static int log_category(int level, const wchar_t *text)
     return -1;
 }
 
+/* 功能：判断环形日志缓冲区中的指定记录是否符合当前分类筛选。 */
 static int log_line_matches(unsigned idx)
 {
     if (g_log_filter == LOG_FILTER_ALL)
@@ -6039,8 +6176,7 @@ static int log_line_matches(unsigned idx)
     return log_category(g_log_level[idx], g_log[idx]) == g_log_filter;
 }
 
-/* The console repaints for every incoming line, so the ring is filtered once
-   per change instead of once per paint. */
+/* 功能：日志或筛选条件变化时重建匹配索引缓存，避免每次重绘都遍历环形缓冲区。 */
 static void log_matches_update(void)
 {
     unsigned total = 0;
@@ -6057,6 +6193,7 @@ static void log_matches_update(void)
     g_log_matches_dirty = 0;
 }
 
+/* 功能：绘制日志面板、筛选及复制控件，并按宽度和滚动位置显示匹配的日志。 */
 static void draw_console(HDC dc)
 {
     RECT rc;
@@ -6260,6 +6397,7 @@ static void draw_console(HDC dc)
     }
 }
 
+/* 功能：绘制底部状态栏中的会话状态、运行库信息、主机密钥文件提示和时钟。 */
 static void draw_status(HDC dc)
 {
     RECT rc;
@@ -6367,6 +6505,7 @@ static void draw_status(HDC dc)
                DT_NOPREFIX);
 }
 
+/* 功能：将 SOCKS 累计字节数按 1024 进位格式化为带单位的流量文本。 */
 static void socks_format_bytes(wchar_t *out, size_t capacity,
                                unsigned long long bytes)
 {
@@ -6384,7 +6523,7 @@ static void socks_format_bytes(wchar_t *out, size_t capacity,
         out[capacity - 1] = L'\0';
 }
 
-/* Draws one input box and, when focused, the blinking caret at the end. */
+/* 功能：绘制 SOCKS 输入框，按需遮蔽密码，并在获得焦点时显示末尾的闪烁光标。 */
 static void socks_input_box(HDC dc, RECT rc, int field,
                             const wchar_t *placeholder, int mask)
 {
@@ -6429,12 +6568,14 @@ static void socks_input_box(HDC dc, RECT rc, int field,
     }
 }
 
+/* 功能：使用小号界面字体和指定颜色绘制 SOCKS 配置标签。 */
 static void socks_label(HDC dc, RECT rc, const wchar_t *text, COLORREF color)
 {
     pf_ui_text(dc, pf_theme_cur.body_sm, color, text, rc,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* 功能：在 SOCKS 服务统计单元格中上下排列并绘制标签与数值。 */
 static void socks_stat(HDC dc, RECT cell, const wchar_t *label,
                        const wchar_t *value)
 {
@@ -6450,6 +6591,7 @@ static void socks_stat(HDC dc, RECT cell, const wchar_t *label,
                DT_NOPREFIX);
 }
 
+/* 功能：绘制 SOCKS5 服务状态、流量统计、可滚动配置表单及保存按钮，更新命中区域。 */
 static void draw_socks_page(HDC dc)
 {
     static const wchar_t *const exit_labels[2] = {L"SSH 隧道", L"本机直连"};
@@ -6699,6 +6841,7 @@ static void draw_socks_page(HDC dc)
                DT_NOPREFIX);
 }
 
+/* 功能：绘制工作区页签，并按当前选中页绘制规则、终端、日志、SOCKS 或设置内容。 */
 static void draw_page_pane(HDC dc)
 {
     draw_workspace_tabs(dc);
@@ -6717,6 +6860,7 @@ static void draw_page_pane(HDC dc)
 
 }
 
+/* 功能：按面板类型返回工作区或侧栏/状态栏背景色。 */
 static COLORREF pane_background(int pane)
 {
     return pane == PF_PANE_PAGE
@@ -6724,11 +6868,8 @@ static COLORREF pane_background(int pane)
                : pf_theme_cur.bg_soft;
 }
 
-/* Paints one pane. The buffer covers only the invalid rectangle and its
-   origin is moved so the drawing code keeps using main-window coordinates. */
-/* Keyboard focus ring: two one pixel outlines just inside the control edge,
-   following its corner radius. It is read from the pane's fresh hit map, so a
-   scrolled or re-laid-out button keeps its ring in the right place. */
+/* 功能：沿控件圆角内侧绘制两条单像素键盘焦点轮廓；使用面板最新命中表定位，
+   确保按钮滚动或重新布局后焦点环仍对齐。 */
 static void draw_focus_ring(HDC dc, int pane)
 {
     RECT rc;
@@ -6745,6 +6886,7 @@ static void draw_focus_ring(HDC dc, int pane)
                 pf_theme_cur.lime);
 }
 
+/* 功能：重建面板命中表并双缓冲绘制失效区域；平移缓冲原点以沿用主窗口坐标。 */
 static void paint_pane(HWND window, int pane)
 {
     PAINTSTRUCT ps;
@@ -6787,6 +6929,7 @@ static void paint_pane(HWND window, int pane)
     EndPaint(window, &ps);
 }
 
+/* 功能：处理绘制面板的大小变化与重绘消息，将鼠标命中穿透给下方主窗口。 */
 static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM wparam,
                                   LPARAM lparam)
 {
@@ -6808,6 +6951,7 @@ static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM wparam,
     }
 }
 
+/* 功能：复制宽字符串到堆内存，调用方负责释放；分配失败返回 NULL。 */
 static wchar_t *dup_wide(const wchar_t *text)
 {
     size_t chars = wcslen(text) + 1;
@@ -6818,6 +6962,7 @@ static wchar_t *dup_wide(const wchar_t *text)
     return copy;
 }
 
+/* 功能：向界面环形日志缓冲区追加记录，满时丢弃最早记录，并更新筛选缓存与滚动位置。 */
 static void log_append(int level, const wchar_t *text)
 {
     unsigned idx;
@@ -6844,6 +6989,7 @@ static void log_append(int level, const wchar_t *text)
         InvalidateRect(g_window, &g_layout.console_body, FALSE);
 }
 
+/* 功能：释放所有界面日志字符串并重置日志计数、滚动偏移和筛选缓存。 */
 static void free_log(void)
 {
     for (unsigned i = 0; i < PF_UI_LOG_LINES; i++) {
@@ -6857,8 +7003,8 @@ static void free_log(void)
     g_log_matches_dirty = 1;
 }
 
-/* Copies the lines currently visible under the active filter, oldest first.
-   The log is read-only state, so this is the only way to export diagnostics. */
+/* 功能：将当前筛选条件下的全部匹配日志按从旧到新的顺序复制到剪贴板，成功返回 1；
+   日志面板为只读，复制是该面板导出诊断内容的方式。 */
 static int ui_log_copy(void)
 {
     size_t chars = 0;
@@ -6923,6 +7069,7 @@ static int ui_log_copy(void)
     return copied;
 }
 
+/* 功能：将宽字符终端输出转换为 UTF-8 后送入终端解析器，清除选区并请求重绘。 */
 static void term_append(int kind, const wchar_t *text)
 {
     (void)kind;
@@ -6941,6 +7088,7 @@ static void term_append(int kind, const wchar_t *text)
     }
 }
 
+/* 功能：销毁本地终端对象并重置选区、Shell 请求标志及回滚位置。 */
 static void free_term(void)
 {
     ui_terminal_clear_selection();
@@ -6950,6 +7098,7 @@ static void free_term(void)
     g_term_scroll = 0;
 }
 
+/* 功能：询问关闭方式并返回取消、托盘或退出结果；选择托盘时隐藏窗口并显示提示。 */
 int pf_ui_close_ask(void)
 {
     int choice;
@@ -6968,6 +7117,7 @@ int pf_ui_close_ask(void)
     return PF_UI_CLOSE_QUIT;
 }
 
+/* 功能：关闭应用后台工作，并释放消息队列中尚未处理的日志和终端数据包。 */
 void pf_ui_shutdown(void)
 {
     MSG message;
@@ -6984,6 +7134,7 @@ void pf_ui_shutdown(void)
         free((pf_term_packet *)message.lParam);
 }
 
+/* 功能：应用新的 DPI，按需重建终端字体、重新布局及调整终端尺寸，最后请求重绘。 */
 void pf_ui_apply_dpi(UINT dpi)
 {
     if (pf_theme_set_dpi(dpi)) {
@@ -6998,6 +7149,7 @@ void pf_ui_apply_dpi(UINT dpi)
     InvalidateRect(g_window, NULL, FALSE);
 }
 
+/* 功能：处理关闭请求，仅在用户选择退出时关闭后台工作并销毁主窗口。 */
 static LRESULT handle_close(HWND window)
 {
     if (pf_ui_close_ask() != PF_UI_CLOSE_QUIT)
@@ -7008,6 +7160,7 @@ static LRESULT handle_close(HWND window)
     return 0;
 }
 
+/* 功能：主界面窗口过程，分派创建/销毁、定时刷新、键鼠输入、托盘及后台通知消息。 */
 LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
                                    LPARAM lparam)
 {

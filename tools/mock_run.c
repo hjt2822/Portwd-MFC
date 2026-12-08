@@ -8,6 +8,7 @@
 
 #include "mock_sshd.h"
 
+/* 功能：启动回环 mock sshd，向 stdout 打印实际端口后持续运行，供界面测试连接使用。 */
 int main(int argc, char **argv)
 {
     pf_mock_sshd *server = NULL;

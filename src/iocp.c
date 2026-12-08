@@ -51,6 +51,7 @@ struct pf_iocp {
     int stopping;
 };
 
+/* 功能：关闭端点并标记终结；有错误时先中止中继，再关闭套接字，重复调用安全。 */
 static void close_endpoint(endpoint *e, int error)
 {
     if (e->closing)
@@ -65,6 +66,7 @@ static void close_endpoint(endpoint *e, int error)
     /* Operation storage and queue reservations survive cancelled I/O. */
 }
 
+/* 功能：登记一次刚提交的异步 I/O：清零 OVERLAPPED、标记挂起并增加端点未完成计数。 */
 static void submitted(endpoint *e, operation *op)
 {
     memset(&op->overlapped, 0, sizeof(op->overlapped));
@@ -72,12 +74,14 @@ static void submitted(endpoint *e, operation *op)
     e->pending++;
 }
 
+/* 功能：注销一次已完成的异步 I/O，并递减端点未完成计数。 */
 static void retire(endpoint *e, operation *op)
 {
     op->pending = 0;
     e->pending--;
 }
 
+/* 功能：创建覆盖 I/O 的回环套接字并挂入完成端口，然后发起异步 ConnectEx 连接。 */
 static void start_connect(pf_iocp *engine, endpoint *e)
 {
     GUID guid = WSAID_CONNECTEX;
@@ -116,6 +120,7 @@ fail:
     close_endpoint(e, WSAGetLastError() ? WSAGetLastError() : -1);
 }
 
+/* 功能：推进端点的连接/收发状态机：检查错误和超时，投递 WSARecv/WSASend，必要时半关闭并回收连接。 */
 static void drive_endpoint(pf_iocp *engine, endpoint *e)
 {
     WSABUF buffer;
@@ -179,6 +184,7 @@ static void drive_endpoint(pf_iocp *engine, endpoint *e)
         close_endpoint(e, 0);
 }
 
+/* 功能：处理一次 IOCP 完成事件：连接成功时设置 TCP 选项与 keepalive，收发完成时更新中继数据、EOF 和错误状态。 */
 static void completed(operation *op, DWORD bytes, int error)
 {
     endpoint *e = op->owner;
@@ -234,6 +240,7 @@ static void completed(operation *op, DWORD bytes, int error)
         close_endpoint(e, error);
 }
 
+/* 功能：IOCP 工作线程：接收新端点、驱动其收发进度、回收已关闭端点，并循环等待完成事件。 */
 static unsigned __stdcall completion_thread(void *opaque)
 {
     pf_iocp *engine = opaque;
@@ -289,6 +296,7 @@ static unsigned __stdcall completion_thread(void *opaque)
     return 0;
 }
 
+/* 功能：初始化 Winsock、完成端口与工作线程，成功时通过 out 返回 IOCP 引擎。 */
 int pf_iocp_start(pf_iocp **out)
 {
     pf_iocp *engine;
@@ -321,7 +329,7 @@ int pf_iocp_start(pf_iocp **out)
     return 0;
 }
 
-/* Shared by connect and attach: publish an endpoint to the worker. */
+/* 功能：把端点放入引擎的待处理队列并唤醒工作线程；连接和接管套接字共用，队列满或已停止时失败。 */
 static int submit_endpoint(pf_iocp *engine, endpoint *e)
 {
     EnterCriticalSection(&engine->lock);
@@ -338,6 +346,7 @@ static int submit_endpoint(pf_iocp *engine, endpoint *e)
     return 0;
 }
 
+/* 功能：为本地回环端口创建端点并提交异步连接请求，timeout_ms 为 0 时使用默认 10 秒。 */
 int pf_iocp_connect(pf_iocp *engine, pf_relay *relay,
                     unsigned short port, unsigned timeout_ms)
 {
@@ -365,6 +374,7 @@ int pf_iocp_connect(pf_iocp *engine, pf_relay *relay,
     return 0;
 }
 
+/* 功能：接管一个已连接的套接字：挂入完成端口、设置 TCP_NODELAY 与 keepalive，再交给工作线程收发。 */
 int pf_iocp_attach(pf_iocp *engine, pf_relay *relay, SOCKET socket)
 {
     endpoint *e;
@@ -409,6 +419,7 @@ int pf_iocp_attach(pf_iocp *engine, pf_relay *relay, SOCKET socket)
     return 0;
 }
 
+/* 功能：通知工作线程停止并等待其退出，然后释放完成端口、锁、引擎内存和 Winsock 资源。 */
 void pf_iocp_stop(pf_iocp *engine)
 {
     if (engine == NULL)

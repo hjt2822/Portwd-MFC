@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <wchar.h>
 
+/* 功能：用指定字体测量文本宽度（物理像素），用于布局计算。 */
 int pf_ui_text_width(HDC dc, HFONT font, const wchar_t *text)
 {
     SIZE size;
@@ -15,6 +16,7 @@ int pf_ui_text_width(HDC dc, HFONT font, const wchar_t *text)
     return size.cx;
 }
 
+/* 功能：按 amount/255 的比例把 from 颜色混合向 to 颜色，返回混合后的颜色。 */
 static COLORREF blend_color(COLORREF from, COLORREF to, int amount)
 {
     int r = (GetRValue(from) * (255 - amount) + GetRValue(to) * amount) / 255;
@@ -24,6 +26,7 @@ static COLORREF blend_color(COLORREF from, COLORREF to, int amount)
     return RGB(r, g, b);
 }
 
+/* 功能：根据按钮种类和交互状态计算填充色、边框色和文字色。 */
 static void button_colors(pf_button_kind kind, pf_part_state state,
                           COLORREF *fill, COLORREF *border, COLORREF *text)
 {
@@ -100,6 +103,7 @@ static void button_colors(pf_button_kind kind, pf_part_state state,
         *fill = pf_theme_cur.bg_soft;
 }
 
+/* 功能：绘制按钮：圆角底色/边框、上下高光边和居中标签。 */
 void pf_ui_button(HDC dc, RECT rc, const wchar_t *label, pf_button_kind kind,
                   pf_part_state state)
 {
@@ -143,6 +147,7 @@ void pf_ui_button(HDC dc, RECT rc, const wchar_t *label, pf_button_kind kind,
                DT_NOPREFIX);
 }
 
+/* 功能：计算标签页宽度：左右内边距 + 标签文本 + 间距 + 计数徽章宽度。 */
 int pf_ui_tab_width(HDC dc, const wchar_t *label, unsigned count)
 {
     wchar_t counts[16];
@@ -155,6 +160,7 @@ int pf_ui_tab_width(HDC dc, const wchar_t *label, unsigned count)
            pf_ui_px(7) + chip_w + pf_ui_px(13);
 }
 
+/* 功能：绘制标签页：标签文本、数量徽章以及选中/悬停时底部的指示线。 */
 void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
                int selected, int hovered)
 {
@@ -210,6 +216,7 @@ void pf_ui_tab(HDC dc, RECT rc, const wchar_t *label, unsigned count,
     }
 }
 
+/* 功能：绘制分段选择控件：外框内等分排列各选项，高亮当前选中和悬停项。 */
 void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
                    unsigned count, unsigned selected, int hovered)
 {
@@ -253,6 +260,7 @@ void pf_ui_segment(HDC dc, RECT rc, const wchar_t *const *labels,
     }
 }
 
+/* 功能：绘制开关：胶囊形轨道和可左右移动的圆点，on 控制圆点位置与颜色。 */
 void pf_ui_switch(HDC dc, RECT rc, int on, int hovered)
 {
     int h = rc.bottom - rc.top;
@@ -276,6 +284,7 @@ void pf_ui_switch(HDC dc, RECT rc, int on, int hovered)
                 on ? pf_theme_cur.lime : pf_theme_cur.dot_off, PF_COLOR_NONE);
 }
 
+/* 功能：绘制状态徽章：圆角底色、左侧圆点指示和文本。 */
 void pf_ui_badge(HDC dc, RECT rc, const wchar_t *label, pf_badge_kind kind)
 {
     COLORREF fill = pf_theme_cur.bg_input;
@@ -326,6 +335,7 @@ void pf_ui_badge(HDC dc, RECT rc, const wchar_t *label, pf_badge_kind kind)
                DT_NOPREFIX);
 }
 
+/* 功能：绘制小型标签块（chip），选中或悬停时改变底色和边框。 */
 void pf_ui_chip(HDC dc, RECT rc, const wchar_t *label, int selected,
                 int hovered)
 {
@@ -339,6 +349,7 @@ void pf_ui_chip(HDC dc, RECT rc, const wchar_t *label, int selected,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
+/* 功能：绘制输入框：圆角底色、聚焦边框，并显示文本或占位提示。 */
 void pf_ui_input(HDC dc, RECT rc, const wchar_t *text,
                  const wchar_t *placeholder, int mono, int focused)
 {
@@ -358,6 +369,7 @@ void pf_ui_input(HDC dc, RECT rc, const wchar_t *text,
                DT_NOPREFIX);
 }
 
+/* 功能：绘制空状态提示：在区域中央排布标题和副标题两行文字。 */
 void pf_ui_empty(HDC dc, RECT rc, const wchar_t *title,
                  const wchar_t *subtitle)
 {

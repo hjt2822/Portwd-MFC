@@ -147,6 +147,7 @@ int pf_ssh_set_forwards(pf_ssh *s, const pf_ssh_forward *fw, unsigned count);
    before returning. Do not call from a callback. Safe on NULL. */
 void pf_ssh_stop(pf_ssh *s);
 
+/* 功能：线程安全地获取当前 SSH 状态，并可选写出状态详情。 */
 pf_ssh_state pf_ssh_get_state(pf_ssh *s, char *detail, size_t detail_cb);
 
 /* Read-only snapshot, safe from any thread. out is zeroed when s is NULL. */
@@ -192,11 +193,16 @@ int pf_ssh_exec(pf_ssh *s, const char *command, pf_ssh_exec_cb cb,
 typedef void (*pf_ssh_shell_output_cb)(const char *output, size_t length,
                                       void *opaque);
 typedef void (*pf_ssh_shell_state_cb)(const char *detail, void *opaque);
+/* 功能：请求会话线程启动持久 shell，并注册输出和状态回调。 */
 int pf_ssh_shell_start(pf_ssh *s, pf_ssh_shell_output_cb cb, void *opaque,
                        pf_ssh_shell_state_cb state_cb);
+/* 功能：查询持久 shell 是否已启动。 */
 int pf_ssh_shell_is_started(pf_ssh *s);
+/* 功能：将输入数据排队写入远端持久 shell。 */
 int pf_ssh_shell_write(pf_ssh *s, const char *input, size_t length);
+/* 功能：请求调整远端持久 shell 的终端列数和行数。 */
 int pf_ssh_shell_resize(pf_ssh *s, unsigned cols, unsigned rows);
+/* 功能：请求向远端持久 shell 发送 Ctrl-C 中断字符。 */
 int pf_ssh_shell_interrupt(pf_ssh *s);
 
 /* ------------------------------------------------------------------ */

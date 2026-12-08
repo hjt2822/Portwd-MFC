@@ -35,13 +35,18 @@ int pf_log_open(const wchar_t *path);
 /* Defaults to exe_dir\portfwd.log. */
 int pf_log_open_default(void);
 
+/* 功能：关闭日志文件。 */
 void pf_log_close(void);
 
+/* 功能：设置额外的日志回调及上下文。 */
 void pf_log_set_sink(pf_log_sink sink, void *ctx);
+/* 功能：设置最低输出级别。 */
 void pf_log_set_level(pf_log_level min_level);
 
+/* 功能：写入一条日志（printf 风格格式串）。 */
 void pf_log_write(pf_log_level level, const char *fmt, ...);
 
+/* 功能：返回日志级别的文本名称。 */
 const char *pf_log_level_name(pf_log_level level);
 
 #ifdef __cplusplus

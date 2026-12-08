@@ -21,9 +21,11 @@ typedef struct {
 
 /* Adds the notification icon. Returns 0 on success. */
 int pf_tray_init(HWND owner);
+/* 功能：移除托盘图标。 */
 void pf_tray_shutdown(void);
 /* Re-adds the icon after Explorer restarts. */
 void pf_tray_rebuild(void);
+/* 功能：更新托盘菜单使用的状态快照。 */
 void pf_tray_set_state(const pf_tray_state *state);
 /* Handles PF_WM_TRAY_EVENT; lparam carries the icon mouse message. */
 void pf_tray_handle(WPARAM wparam, LPARAM lparam);

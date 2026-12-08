@@ -26,6 +26,7 @@ static int hovered_row = -1;
 static RECT list_rect, footer_rect;
 static LRESULT CALLBACK panel_proc(HWND, UINT, WPARAM, LPARAM);
 
+/* 功能：把字节数格式化为带单位的可读文本（B / KB / MB / GB）。 */
 static void format_size(unsigned long long size, wchar_t *text, size_t cap)
 {
     if (size < 1024) _snwprintf(text, cap, L"%llu B", size);
@@ -34,6 +35,7 @@ static void format_size(unsigned long long size, wchar_t *text, size_t cap)
     else _snwprintf(text, cap, L"%.2f GB", (double)size / (1024 * 1024 * 1024));
 }
 
+/* 功能：按连接/忙碌状态和当前选中项启用或禁用各控件。 */
 static void sync_enabled(void)
 {
     int ready = snapshot.connected && !snapshot.busy;
@@ -48,6 +50,7 @@ static void sync_enabled(void)
     EnableWindow(controls[1], snapshot.connected || snapshot.detail[0]);
 }
 
+/* 功能：主题、DPI 或语言环境变化时同步控件字体、列表颜色和行高。 */
 static void sync_theme(void)
 {
     if (current_theme == (int)pf_theme_kind_cur() && current_dpi == pf_theme_dpi()) return;
@@ -73,11 +76,13 @@ static void sync_theme(void)
     RedrawWindow(panel_window, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
+/* 功能：移动指定控件并重绘，宽高至少为 1。 */
 static void place(int i, int x, int y, int w, int h)
 {
     MoveWindow(controls[i], x, y, w > 0 ? w : 1, h > 0 ? h : 1, TRUE);
 }
 
+/* 功能：按面板客户区尺寸排布 SFTP 各控件，并调整文件列表各列宽度。 */
 static void panel_layout(void)
 {
     RECT rc; int p = pf_ui_px(16), gap = pf_ui_px(8), h = pf_ui_px(30);
@@ -107,6 +112,7 @@ static void panel_layout(void)
     ListView_SetColumnWidth(controls[7],2,pf_ui_px(96));
 }
 
+/* 功能：子控件子类化过程：绘制页眉、列表与边线，处理悬停、焦点和键盘导航。 */
 static LRESULT CALLBACK path_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                  UINT_PTR id, DWORD_PTR data)
 {
@@ -180,6 +186,7 @@ static LRESULT CALLBACK path_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     return DefSubclassProc(hwnd,msg,wp,lp);
 }
 
+/* 功能：创建（首次调用）并显示/隐藏 SFTP 面板，在可见时定位并同步布局。 */
 void pf_ui_sftp_layout(HWND parent, RECT area, int visible)
 {
     parent_window = parent;
@@ -220,6 +227,7 @@ void pf_ui_sftp_layout(HWND parent, RECT area, int visible)
     ShowWindow(panel_window,visible?SW_SHOWNA:SW_HIDE);
 }
 
+/* 功能：绘制面板背景、标题、状态徽章、路径框、状态文字和传输进度条。 */
 static void paint_panel(HDC dc)
 {
     RECT rc, r, path; wchar_t text[1200], done[48], total[48];
@@ -265,6 +273,7 @@ static void paint_panel(HDC dc)
     pf_ui_text(dc,pf_theme_cur.body_sm,pf_theme_cur.muted,text,r,DT_SINGLELINE|DT_END_ELLIPSIS);
 }
 
+/* 功能：自绘文件列表的一行：底色、文件/目录图标、各列文本和选中标记。 */
 static void paint_file_row(NMLVCUSTOMDRAW *draw)
 {
     int index=(int)draw->nmcd.dwItemSpec;
@@ -303,6 +312,7 @@ static void paint_file_row(NMLVCUSTOMDRAW *draw)
     }
 }
 
+/* 功能：面板窗口过程：处理绘制、按钮自绘、命令转发、列表通知和销毁清理。 */
 static LRESULT CALLBACK panel_proc(HWND window,UINT msg,WPARAM wp,LPARAM lp)
 {
     switch(msg) {
@@ -391,6 +401,7 @@ static LRESULT CALLBACK panel_proc(HWND window,UINT msg,WPARAM wp,LPARAM lp)
     return DefWindowProcW(window,msg,wp,lp);
 }
 
+/* 功能：轮询 SFTP 快照，必要时刷新文件列表和面板，并处理覆盖确认提示。 */
 void pf_ui_sftp_poll(void)
 {
     int old_connected=snapshot.connected,old_busy=snapshot.busy;
@@ -426,14 +437,17 @@ void pf_ui_sftp_poll(void)
     }
     if(!snapshot.overwrite) prompted=0;
 }
+/* 功能：把文件名拼接为远程路径；名称非法（空、含分隔符或为 . / ..）时返回 -1。 */
 static int join(const char *name,char *dst,size_t cap) {
     if(!name || !name[0] || strchr(name,'/') || strchr(name,'\\') || !strcmp(name,".") || !strcmp(name,"..")) return -1;
     return snprintf(dst,cap,"%s%s%s",snapshot.path,strcmp(snapshot.path,"/")?"/":"",name)>=(int)cap?-1:0;
 }
+/* 功能：双击/回车打开选中项：目录或符号链接则请求进入该路径。 */
 void pf_ui_sftp_activate(void) {
     int i=ListView_GetNextItem(controls[7],-1,LVNI_SELECTED); char path[PF_SFTP_PATH];
     if(!snapshot.busy && i>=0 && (unsigned)i<snapshot.count && (snapshot.entries[i].type==2 || snapshot.entries[i].type==3) && !join(snapshot.entries[i].name,path,sizeof(path))) pf_sftp_request(1,path,NULL);
 }
+/* 功能：执行 SFTP 面板命令：断开、取消、上级目录、刷新/转到、上传和下载。 */
 void pf_ui_sftp_command(unsigned id) {
     char remote[PF_SFTP_PATH]; wchar_t local[32768]={0};
     int selected=ListView_GetNextItem(controls[7],-1,LVNI_SELECTED);

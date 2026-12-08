@@ -50,12 +50,8 @@ typedef struct {
     pf_socks_options socks; /* SOCKS_SERVER, fixed buffers only */
 } app_cmd;
 
-/*
- * The sink runs on whichever thread emitted the line, so it only converts the
- * text and posts it. The window handle travels as the sink context, which is
- * swapped under the logger's lock in pf_app_shutdown(); a message posted to an
- * already destroyed window is harmless.
- */
+/* 功能：在任意产生日志的线程中仅转换 UTF-8 文本并投递到界面窗口；窗口句柄通过上下文传入，
+   pf_app_shutdown() 在日志锁下替换该上下文，投递到已销毁窗口也无害。 */
 static void app_log_sink(pf_log_level level, const char *line, void *ctx)
 {
     HWND window = (HWND)ctx;
@@ -115,7 +111,7 @@ static char *g_password_view;
 static char *g_socks_password_view;
 static HWND g_ui_window; /* main window for PF_WM_APP_TERM posts */
 
-/* Posts one terminal line to the UI. The GUI thread owns and frees the text. */
+/* 功能：将一行终端文本转换为宽字符并投递到界面窗口，由界面线程负责释放文本。 */
 static void term_post(int kind, const char *utf8)
 {
     wchar_t *text;
@@ -129,6 +125,7 @@ static void term_post(int kind, const char *utf8)
         free(text);
 }
 
+/* 功能：将源字符串安全复制到指定容量的缓冲区，源为空时写入空字符串。 */
 static void copy_string(char *dst, size_t dst_cb, const char *src)
 {
     if (dst == NULL || dst_cb == 0)
@@ -140,6 +137,7 @@ static void copy_string(char *dst, size_t dst_cb, const char *src)
     snprintf(dst, dst_cb, "%s", src);
 }
 
+/* 功能：释放命令所拥有的密码、命令文本和 shell 输入，并安全清零命令结构。 */
 static void cmd_clear(app_cmd *cmd)
 {
     if (cmd->password != NULL) {
@@ -151,6 +149,7 @@ static void cmd_clear(app_cmd *cmd)
     SecureZeroMemory(cmd, sizeof(*cmd));
 }
 
+/* 功能：在锁保护下将命令放入有界队列并唤醒控制线程；停止或队列已满时返回失败。 */
 static int queue_push(const app_cmd *cmd)
 {
     int rc = -1;
@@ -169,6 +168,7 @@ static int queue_push(const app_cmd *cmd)
     return rc;
 }
 
+/* 功能：更新供界面读取的登录密码副本，并在替换旧副本前清除其内容。 */
 static void set_password_view(const char *utf8)
 {
     char *copy = NULL;
@@ -188,6 +188,7 @@ static void set_password_view(const char *utf8)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：更新供界面读取的 SOCKS5 密码副本，并在替换旧副本前清除其内容。 */
 static void set_socks_password_view(const char *utf8)
 {
     char *copy = NULL;
@@ -207,6 +208,7 @@ static void set_socks_password_view(const char *utf8)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：将当前配置保存到默认 cfg.ini 路径，定位或写入失败时记录警告。 */
 static void save_config(void)
 {
     wchar_t path[1024];
@@ -222,6 +224,7 @@ static void save_config(void)
         pf_log_write(PF_LOG_WARN, "写入 cfg.ini 失败");
 }
 
+/* 功能：用界面提交的连接凭据更新全局配置，并安全替换密码及其界面读取副本。 */
 static void config_from_creds(const pf_app_credentials *creds)
 {
     copy_string(g_config.host, sizeof(g_config.host), creds->host);
@@ -253,6 +256,7 @@ static void config_from_creds(const pf_app_credentials *creds)
     set_password_view(g_config.password);
 }
 
+/* 功能：将应用状态标记为致命错误、保存错误详情并写入错误日志。 */
 static void set_fatal(const char *message)
 {
     g_state = PF_APP_FATAL;
@@ -260,6 +264,7 @@ static void set_fatal(const char *message)
     pf_log_write(PF_LOG_ERROR, "%s", message);
 }
 
+/* 功能：清空 SSH 会话信息和错误详情，并将应用及 SSH 状态重置为离线。 */
 static void clear_session(void)
 {
     memset(&g_info, 0, sizeof(g_info));
@@ -279,6 +284,7 @@ typedef struct {
     int count;
 } rule_backup;
 
+/* 功能：备份当前规则表及对应的运行时启用状态，供修改失败时回滚。 */
 static void rules_backup_save(rule_backup *backup)
 {
     backup->count = g_config.rule_count;
@@ -288,6 +294,7 @@ static void rules_backup_save(rule_backup *backup)
            (size_t)backup->count * sizeof(int));
 }
 
+/* 功能：从备份恢复配置中的规则表及其运行时启用状态。 */
 static void rules_backup_restore(const rule_backup *backup)
 {
     g_config.rule_count = backup->count;
@@ -296,8 +303,7 @@ static void rules_backup_restore(const rule_backup *backup)
     memcpy(g_rule_bits, backup->bits, (size_t)backup->count * sizeof(int));
 }
 
-/* Pushes the persisted rules plus runtime switches into the live session.
-   Returns 0 when offline (nothing to apply). */
+/* 功能：将持久化规则和运行时启用开关应用到当前转发会话；会话离线时不执行操作并返回 0。 */
 static int apply_runtime_rules(void)
 {
     pf_forward_rule rows[PF_CONFIG_MAX_RULES];
@@ -313,6 +319,7 @@ static int apply_runtime_rules(void)
                                   g_config.socks_bind);
 }
 
+/* 功能：统计除指定索引外当前配置中的 SOCKS5 规则数量。 */
 static int count_socks_rules(int skip_index)
 {
     int count = 0;
@@ -324,7 +331,7 @@ static int count_socks_rules(int skip_index)
     return count;
 }
 
-/* Returns a Chinese reason when the new row cannot be added. */
+/* 功能：校验新增或更新的规则，返回中文拒绝原因；可选检查规则表容量。 */
 static const char *rule_reject_reason(const pf_rule *rule, int skip_index,
                                       int check_capacity)
 {
@@ -374,6 +381,7 @@ static const char *rule_reject_reason(const pf_rule *rule, int skip_index,
     return NULL;
 }
 
+/* 功能：校验并新增转发规则后应用到活动会话，失败时回滚，成功时保存配置。 */
 static void handle_rule_add(const app_cmd *cmd)
 {
     rule_backup backup;
@@ -417,6 +425,7 @@ static void handle_rule_add(const app_cmd *cmd)
                      (unsigned)rule.remote_port, (unsigned)rule.local_port);
 }
 
+/* 功能：校验并就地更新指定规则，应用失败时恢复原规则并记录结果。 */
 static void handle_rule_update(const app_cmd *cmd)
 {
     rule_backup backup;
@@ -472,6 +481,7 @@ static void handle_rule_update(const app_cmd *cmd)
                      (unsigned)rule.remote_port, (unsigned)rule.local_port);
 }
 
+/* 功能：删除指定规则及其运行状态，应用失败时恢复备份，成功后保存配置。 */
 static void handle_rule_remove(const app_cmd *cmd)
 {
     rule_backup backup;
@@ -517,6 +527,7 @@ static void handle_rule_remove(const app_cmd *cmd)
                      (unsigned)removed.local_port);
 }
 
+/* 功能：在指定位置恢复已删除的规则和启用状态，运行时应用失败时回滚。 */
 static void handle_rule_restore(const app_cmd *cmd)
 {
     rule_backup backup;
@@ -560,6 +571,7 @@ static void handle_rule_restore(const app_cmd *cmd)
     pf_log_write(PF_LOG_INFO, "已恢复被删除的规则");
 }
 
+/* 功能：启用或停用指定规则；无会话或规则无效时记录提示，运行时失败则恢复原状态。 */
 static void handle_rule_enable(const app_cmd *cmd)
 {
     int index = cmd->index;
@@ -593,6 +605,7 @@ static void handle_rule_enable(const app_cmd *cmd)
     g_rules_seq++;
 }
 
+/* 功能：批量设置所有规则的运行时启用状态，并在应用失败时恢复备份。 */
 static void handle_rule_enable_all(const app_cmd *cmd)
 {
     rule_backup backup;
@@ -619,6 +632,7 @@ static void handle_rule_enable_all(const app_cmd *cmd)
     g_rules_seq++;
 }
 
+/* 功能：保存并校验连接凭据，启动 SSH 转发会话，并在新会话中启用全部持久化规则。 */
 static void handle_connect(const app_cmd *cmd)
 {
     pf_ssh_options options;
@@ -678,6 +692,7 @@ static void handle_connect(const app_cmd *cmd)
                  g_config.rule_count);
 }
 
+/* 功能：停止 SSH 转发会话并清空状态，停止前切断 SOCKS5 服务对该会话的引用。 */
 static void handle_disconnect(void)
 {
     if (g_manager == NULL) {
@@ -695,8 +710,7 @@ static void handle_disconnect(void)
     pf_log_write(PF_LOG_INFO, "SSH 会话已断开");
 }
 
-/* Session thread. Splits the captured stdout into terminal lines; stdout stays
-   out of the session log, which only records the command and its exit status. */
+/* 功能：在会话线程中将捕获的标准输出拆为终端行并投递；标准输出不写会话日志，日志仅记录命令及退出状态。 */
 static void exec_output_cb(int exit_status, const char *output, void *opaque)
 {
     char line[400];
@@ -732,6 +746,7 @@ static void exec_output_cb(int exit_status, const char *output, void *opaque)
     pf_log_write(PF_LOG_INFO, "命令完成，退出码 %d", exit_status);
 }
 
+/* 功能：向独立终端 SSH 会话提交远程命令，并向界面回显命令或提交失败原因。 */
 static void handle_exec(const app_cmd *cmd)
 {
     if (cmd->exec_cmd == NULL)
@@ -749,6 +764,7 @@ static void handle_exec(const app_cmd *cmd)
     }
 }
 
+/* 功能：将终端原始字节封装为带会话代次的数据包并投递到界面，投递失败时释放数据包。 */
 static void term_post_raw(const char *bytes, size_t length)
 {
     pf_term_packet *packet;
@@ -767,12 +783,14 @@ static void term_post_raw(const char *bytes, size_t length)
         free(packet);
 }
 
+/* 功能：接收 SSH shell 输出回调并将原始字节转发给终端界面。 */
 static void shell_output_cb(const char *output, size_t length, void *opaque)
 {
     (void)opaque;
     term_post_raw(output, length);
 }
 
+/* 功能：接收 SSH shell 状态变化，向终端界面发布状态详情并标记 shell 已关闭。 */
 static void shell_state_cb(const char *detail, void *opaque)
 {
     (void)opaque;
@@ -780,7 +798,7 @@ static void shell_state_cb(const char *detail, void *opaque)
     InterlockedExchange(&g_terminal_shell_closed, 1);
 }
 
-/* stop joins all callbacks before a generation changes. */
+/* 功能：停止独立终端 SSH 会话并等待回调结束，然后递增会话代次并重置终端状态；调用在控制线程执行。 */
 static void handle_terminal_disconnect(void)
 {
     if (g_terminal_ssh != NULL) {
@@ -795,6 +813,7 @@ static void handle_terminal_disconnect(void)
     copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端已断开");
 }
 
+/* 功能：校验终端连接凭据并启动独立的 SSH 会话，初始化 shell 状态供控制线程轮询。 */
 static void handle_terminal_connect(const app_cmd *cmd)
 {
     const pf_app_credentials *c = &cmd->creds;
@@ -830,6 +849,7 @@ static void handle_terminal_connect(const app_cmd *cmd)
     copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端 SSH 连接中…");
 }
 
+/* 功能：轮询独立终端 SSH 和 shell 状态，按需启动 shell 并更新终端连接详情。 */
 static void sample_terminal(void)
 {
     pf_ssh_state state;
@@ -864,6 +884,7 @@ static void sample_terminal(void)
     }
 }
 
+/* 功能：校验并保存 SOCKS5 服务配置，依据启用设置启动或停止监听服务。 */
 static void handle_socks_server(const app_cmd *cmd)
 {
     pf_socks_options options = cmd->socks;
@@ -920,6 +941,7 @@ static void handle_socks_server(const app_cmd *cmd)
     }
 }
 
+/* 功能：在控制线程中按命令类型执行连接、规则、终端、SFTP、配置或 SOCKS5 操作，并释放命令资源。 */
 static void handle_command(app_cmd *cmd)
 {
     switch (cmd->kind) {
@@ -1003,7 +1025,7 @@ static void handle_command(app_cmd *cmd)
     cmd_clear(cmd);
 }
 
-/* Control thread only. Refreshes the cached session state and counters. */
+/* 功能：在控制线程刷新会话状态、规则启用和绑定情况，以及活动连接数与流量计数。 */
 static void sample_session(void)
 {
     int enabled = 0;
@@ -1080,7 +1102,7 @@ static void sample_session(void)
     g_to_local = to_local;
 }
 
-/* Control thread only. Publishes a complete consistent snapshot. */
+/* 功能：在控制线程汇总应用、会话、规则、SOCKS5 和配置状态，并加锁发布完整一致的界面快照。 */
 static void publish_snapshot(void)
 {
     pf_app_snapshot snap;
@@ -1174,6 +1196,7 @@ static void publish_snapshot(void)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：作为控制线程入口消费命令并周期采样和发布快照，退出时停止会话与服务并保存配置。 */
 static unsigned __stdcall control_thread(void *arg)
 {
     (void)arg;
@@ -1225,7 +1248,7 @@ static unsigned __stdcall control_thread(void *arg)
 }
 
 #ifdef PF_APP_TEST
-/* No configuration, credentials or logs are read from the application folder. */
+/* 功能：用指定主机密钥文件初始化测试环境并启动控制线程，不从应用目录读取配置、凭据或日志。 */
 int pf_app_init_test(HWND window, const wchar_t *known_hosts)
 {
     unsigned thread_id;
@@ -1242,6 +1265,7 @@ int pf_app_init_test(HWND window, const wchar_t *known_hosts)
 }
 #endif
 
+/* 功能：初始化日志与配置，处理旧配置迁移，恢复 SOCKS5 服务并启动应用控制线程。 */
 int pf_app_init(HWND window)
 {
     wchar_t path[1024];
@@ -1327,6 +1351,7 @@ int pf_app_init(HWND window)
     return 0;
 }
 
+/* 功能：通知并等待控制线程退出，清除密码副本，释放 SFTP 和同步资源并关闭日志。 */
 void pf_app_shutdown(void)
 {
     int have_lock = (g_thread != NULL);
@@ -1363,6 +1388,7 @@ void pf_app_shutdown(void)
     pf_log_close();
 }
 
+/* 功能：在锁保护下复制最新应用状态快照，避免界面直接访问控制线程数据。 */
 void pf_app_get_snapshot(pf_app_snapshot *out)
 {
     if (out == NULL)
@@ -1372,6 +1398,7 @@ void pf_app_get_snapshot(pf_app_snapshot *out)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：加锁读取保存的登录密码并转换为 UTF-16；有密码返回 0，空密码返回 1，参数或转换错误返回 -1。 */
 int pf_app_get_password(wchar_t *dst, size_t dst_cch)
 {
     int rc = 1;
@@ -1394,6 +1421,7 @@ int pf_app_get_password(wchar_t *dst, size_t dst_cch)
     return rc;
 }
 
+/* 功能：加锁读取 SOCKS5 服务密码并转换为 UTF-16；有密码返回 0，空密码返回 1，参数或转换错误返回 -1。 */
 int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch)
 {
     int rc = 1;
@@ -1416,6 +1444,7 @@ int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch)
     return rc;
 }
 
+/* 功能：复制 SOCKS5 服务设置并提交异步应用命令，输入无效或队列不可用时返回失败。 */
 int pf_app_socks_server_apply(const pf_socks_options *options)
 {
     app_cmd cmd;
@@ -1433,6 +1462,7 @@ int pf_app_socks_server_apply(const pf_socks_options *options)
     return 0;
 }
 
+/* 功能：复制连接凭据及密码并将 SSH 转发连接请求提交到控制线程队列。 */
 int pf_app_connect(const pf_app_credentials *creds)
 {
     app_cmd cmd;
@@ -1457,6 +1487,7 @@ int pf_app_connect(const pf_app_credentials *creds)
     return 0;
 }
 
+/* 功能：复制凭据和密码，为独立终端或 SFTP 会话提交指定类型的连接命令。 */
 static int independent_connect(const pf_app_credentials *creds, app_cmd_kind kind)
 {
     app_cmd cmd = {0};
@@ -1475,10 +1506,14 @@ static int independent_connect(const pf_app_credentials *creds, app_cmd_kind kin
     return 0;
 }
 
+/* 功能：复制凭据并异步提交独立终端 SSH 连接请求。 */
 int pf_app_terminal_connect(const pf_app_credentials *c) { return independent_connect(c, APP_CMD_TERMINAL_CONNECT); }
+/* 功能：复制凭据并异步提交独立 SFTP 连接请求。 */
 int pf_app_sftp_connect(const pf_app_credentials *c) { return independent_connect(c, APP_CMD_SFTP_CONNECT); }
+/* 功能：先请求取消当前 SFTP 操作，再将断开 SFTP 会话的命令加入队列。 */
 int pf_app_sftp_disconnect(void) { app_cmd cmd = {0}; cmd.kind = APP_CMD_SFTP_DISCONNECT; pf_sftp_cancel(); return queue_push(&cmd); }
 
+/* 功能：将断开独立终端 SSH 会话的请求加入控制线程队列。 */
 int pf_app_terminal_disconnect(void)
 {
     app_cmd cmd = {0};
@@ -1486,6 +1521,7 @@ int pf_app_terminal_disconnect(void)
     return queue_push(&cmd);
 }
 
+/* 功能：异步提交断开当前 SSH 转发会话的命令。 */
 void pf_app_disconnect(void)
 {
     app_cmd cmd;
@@ -1496,6 +1532,7 @@ void pf_app_disconnect(void)
         cmd_clear(&cmd);
 }
 
+/* 功能：复制可编辑配置及密码并提交保存请求，不直接改变正在运行的会话。 */
 int pf_app_save_config(const pf_app_credentials *creds)
 {
     app_cmd cmd;
@@ -1520,6 +1557,7 @@ int pf_app_save_config(const pf_app_credentials *creds)
     return 0;
 }
 
+/* 功能：构造并提交新增规则命令，支持远程转发、本地转发及 SOCKS5，并复制本地转发目标主机。 */
 int pf_app_add_rule_ex(pf_rule_kind kind, unsigned short remote_port,
                        unsigned short local_port, const char *target_host)
 {
@@ -1545,12 +1583,14 @@ int pf_app_add_rule_ex(pf_rule_kind kind, unsigned short remote_port,
     return 0;
 }
 
+/* 功能：通过扩展新增接口提交不指定目标主机的转发或 SOCKS5 规则。 */
 int pf_app_add_rule(pf_rule_kind kind, unsigned short remote_port,
                     unsigned short local_port)
 {
     return pf_app_add_rule_ex(kind, remote_port, local_port, NULL);
 }
 
+/* 功能：检查规则指针、索引和目标主机终止符后，提交就地更新规则的命令。 */
 int pf_app_update_rule(int index, const pf_rule *rule)
 {
     app_cmd cmd;
@@ -1565,6 +1605,7 @@ int pf_app_update_rule(int index, const pf_rule *rule)
     return queue_push(&cmd);
 }
 
+/* 功能：将删除指定索引规则的请求加入控制线程队列。 */
 int pf_app_remove_rule(int index)
 {
     app_cmd cmd;
@@ -1577,6 +1618,7 @@ int pf_app_remove_rule(int index)
     return 0;
 }
 
+/* 功能：复制规则及其启用状态，提交在指定位置恢复已删除规则的请求。 */
 int pf_app_restore_rule(int index, const pf_rule *rule, int enabled)
 {
     app_cmd cmd;
@@ -1593,6 +1635,7 @@ int pf_app_restore_rule(int index, const pf_rule *rule, int enabled)
     return 0;
 }
 
+/* 功能：提交指定规则的运行时启用或停用请求。 */
 int pf_app_set_rule_enabled(int index, int enabled)
 {
     app_cmd cmd;
@@ -1606,6 +1649,7 @@ int pf_app_set_rule_enabled(int index, int enabled)
     return 0;
 }
 
+/* 功能：提交批量启用或停用全部转发规则的命令。 */
 int pf_app_set_all_rules(int enabled)
 {
     app_cmd cmd;
@@ -1618,6 +1662,7 @@ int pf_app_set_all_rules(int enabled)
     return 0;
 }
 
+/* 功能：提交兼容性的 shell 启动命令；实际 shell 由独立终端在认证完成后自动启动。 */
 int pf_app_shell_start(void)
 {
     app_cmd cmd = {0};
@@ -1625,6 +1670,7 @@ int pf_app_shell_start(void)
     return queue_push(&cmd);
 }
 
+/* 功能：校验并复制有界终端输入，附带当前会话代次提交到 shell 写入队列。 */
 int pf_app_shell_write(const char *input, size_t length)
 {
     app_cmd cmd = {0};
@@ -1645,6 +1691,7 @@ int pf_app_shell_write(const char *input, size_t length)
     return 0;
 }
 
+/* 功能：校验终端列数和行数均在 1 至 1000 范围内，并提交 shell 尺寸调整请求。 */
 int pf_app_shell_resize(unsigned cols, unsigned rows)
 {
     app_cmd cmd = {0};
@@ -1656,6 +1703,7 @@ int pf_app_shell_resize(unsigned cols, unsigned rows)
     return queue_push(&cmd);
 }
 
+/* 功能：附带当前终端会话代次提交 shell 中断请求，避免作用于后续会话。 */
 int pf_app_shell_interrupt(void)
 {
     app_cmd cmd = {0};
@@ -1664,6 +1712,7 @@ int pf_app_shell_interrupt(void)
     return queue_push(&cmd);
 }
 
+/* 功能：复制非空远程命令并异步提交执行请求，分配失败或队列不可用时返回失败。 */
 int pf_app_exec(const char *command)
 {
     app_cmd cmd;

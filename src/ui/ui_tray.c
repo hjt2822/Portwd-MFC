@@ -17,6 +17,7 @@ static int g_added;
 static int g_balloon_shown;
 static pf_tray_state g_state;
 
+/* 功能：填充托盘图标结构体（窗口、图标、回调消息、提示文字），供各操作复用。 */
 static void fill_icon(NOTIFYICONDATAW *nid)
 {
     ZeroMemory(nid, sizeof(*nid));
@@ -34,6 +35,7 @@ static void fill_icon(NOTIFYICONDATAW *nid)
     wcscpy(nid->szTip, PF_TRAY_TOOLTIP);
 }
 
+/* 功能：向任务栏注册托盘图标；成功返回 0，失败返回 -1。 */
 int pf_tray_init(HWND owner)
 {
     NOTIFYICONDATAW nid;
@@ -48,6 +50,7 @@ int pf_tray_init(HWND owner)
     return 0;
 }
 
+/* 功能：从任务栏移除托盘图标。 */
 void pf_tray_shutdown(void)
 {
     NOTIFYICONDATAW nid;
@@ -60,6 +63,7 @@ void pf_tray_shutdown(void)
     g_added = 0;
 }
 
+/* 功能：资源管理器重启后重新注册托盘图标，失败时记录警告日志。 */
 void pf_tray_rebuild(void)
 {
     if (g_owner == NULL)
@@ -69,12 +73,14 @@ void pf_tray_rebuild(void)
         pf_log_write(PF_LOG_WARN, "任务栏重建后无法恢复托盘图标");
 }
 
+/* 功能：保存托盘菜单所需的界面状态快照（在线、忙碌、规则数、窗口是否可见）。 */
 void pf_tray_set_state(const pf_tray_state *state)
 {
     if (state != NULL)
         g_state = *state;
 }
 
+/* 功能：显示一次气泡通知；每次进程运行只显示一次。 */
 void pf_tray_balloon(const wchar_t *title, const wchar_t *text)
 {
     NOTIFYICONDATAW nid;
@@ -94,6 +100,7 @@ void pf_tray_balloon(const wchar_t *title, const wchar_t *text)
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+/* 功能：处理托盘图标事件：双击切换主窗口，右键弹出菜单并投递对应命令消息。 */
 void pf_tray_handle(WPARAM wparam, LPARAM lparam)
 {
     HMENU menu;
@@ -150,6 +157,7 @@ void pf_tray_handle(WPARAM wparam, LPARAM lparam)
     }
 }
 
+/* 功能：写入或删除 HKCU Run 键中的开机自启项；成功返回 0。 */
 int pf_tray_autostart_apply(int enabled)
 {
     HKEY key = NULL;

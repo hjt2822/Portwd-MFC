@@ -203,6 +203,7 @@ struct pf_forward_manager {
     volatile LONG64 ext_to_local;
 };
 
+/* 功能：将中继关联到规则槽位，记录撤销与统计代次并增加连接计数。 */
 static void slot_attach(pf_forward_manager *m, channel_relay *c, int slot)
 {
     c->slot = slot;
@@ -214,6 +215,7 @@ static void slot_attach(pf_forward_manager *m, channel_relay *c, int slot)
     }
 }
 
+/* 功能：把中继流量累计到所属规则槽位或外部 SOCKS 统计；统计代次已变化时忽略旧连接。 */
 static void slot_add_stats(pf_forward_manager *m, channel_relay *c,
                            int to_remote, size_t bytes)
 {
@@ -239,6 +241,7 @@ static void slot_add_stats(pf_forward_manager *m, channel_relay *c,
     InterlockedExchange64(&slot->last_activity, (LONG64)GetTickCount64());
 }
 
+/* 功能：释放一条中继通道（按需中止 relay），递减槽位与全局活动计数并释放内存。 */
 static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
 {
     if (abort)
@@ -263,6 +266,7 @@ static void dispose_channel(pf_forward_manager *m, channel_relay *c, int abort)
 static int admit_channel(pf_forward_manager *m);
 static void admit_refund(pf_forward_manager *m);
 
+/* 功能：在 SOCKS 握手阶段发送小段数据；不处理部分写入，失败由握手超时统一回收。 */
 static void socks_send(SOCKET s, const unsigned char *data, int len)
 {
     /* Greeting and reply frames are tiny and loopback-bound; a client that
@@ -270,6 +274,7 @@ static void socks_send(SOCKET s, const unsigned char *data, int len)
     send(s, (const char *)data, len, 0);
 }
 
+/* 功能：发送固定 10 字节的 SOCKS5 CONNECT 回复，code 为握手结果码。 */
 static void socks_send_reply(SOCKET s, unsigned char code)
 {
     unsigned char reply[10] = {5, 0, 0, 1, 0, 0, 0, 0, 0, 0};
@@ -278,7 +283,7 @@ static void socks_send_reply(SOCKET s, unsigned char code)
     socks_send(s, reply, (int)sizeof(reply));
 }
 
-/* Reads exactly want - have bytes: 1 complete, 0 need more, -1 failure. */
+/* 功能：读取直到凑满 want-have 字节：1 完成、0 仍需更多（非阻塞）、-1 连接失败或关闭。 */
 static int socks_read(socks_conn *c)
 {
     for (;;) {
@@ -301,8 +306,7 @@ static int socks_read(socks_conn *c)
     }
 }
 
-/* Advances the handshake. 1 = request handed to the SSH thread (pending),
-   0 = needs more bytes, -1 = drop the client (a reply may already be sent). */
+/* 功能：推进 SOCKS5 握手状态机：1 请求已交给 SSH 线程、0 需要更多数据、-1 丢弃客户端。 */
 static int socks_advance(pf_forward_manager *m, socks_conn *c)
 {
     for (;;) {
@@ -440,9 +444,7 @@ static int socks_advance(pf_forward_manager *m, socks_conn *c)
     }
 }
 
-/* Session thread: publish the opened channel or fail the waiting client. The
-   socket becomes IOCP-owned only on success; otherwise the SOCKS thread still
-   owns it and replies with a failure. */
+/* 功能：SSH 线程回调：发布已打开的通道或通知等待客户端失败；仅成功时才把套接字交给 IOCP。 */
 static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
 {
     socks_conn *c = event->token;
@@ -497,6 +499,7 @@ static void socks_complete(pf_forward_manager *m, const pf_ssh_event *event)
     InterlockedExchange(&c->result, -1);
 }
 
+/* 功能：从外部 SOCKS 客户端链表中摘除指定条目（加锁保证与 SSH 线程安全）。 */
 static void socks_ext_unlink(pf_forward_manager *m, socks_conn *c)
 {
     socks_conn **link;
@@ -510,8 +513,7 @@ static void socks_ext_unlink(pf_forward_manager *m, socks_conn *c)
     LeaveCriticalSection(&m->ext_lock);
 }
 
-/* Session thread: completes a channel requested by the standalone SOCKS5
-   server. The server worker is gone, so this owns the socket either way. */
+/* 功能：完成独立 SOCKS5 服务发起的 direct-tcpip 请求；服务线程已退出，套接字由本函数负责收尾。 */
 static void socks_ext_complete(pf_forward_manager *m,
                                const pf_ssh_event *event)
 {
@@ -562,9 +564,7 @@ static void socks_ext_complete(pf_forward_manager *m,
     free(c);
 }
 
-/* 1 = allow one new direct-tcpip channel, 0 = refuse (caller drops the
-   client with a transient failure reply). The SOCKS and local listener
-   threads both call this, hence the lock. */
+/* 功能：令牌桶限流：允许新的 direct-tcpip 通道返回 1，拒绝返回 0；拒绝告警按窗口限频。 */
 static int admit_channel(pf_forward_manager *m)
 {
     ULONGLONG now = GetTickCount64();
@@ -601,8 +601,7 @@ static int admit_channel(pf_forward_manager *m)
     return allowed;
 }
 
-/* A refused local-forward accept consumes no channel: hand the token back so
-   a burst of local connections cannot starve the SOCKS side. */
+/* 功能：归还未使用的限流令牌，避免一批被拒的本地连接耗尽 SOCKS 侧的配额。 */
 static void admit_refund(pf_forward_manager *m)
 {
     EnterCriticalSection(&m->admit_lock);
@@ -611,6 +610,7 @@ static void admit_refund(pf_forward_manager *m)
     LeaveCriticalSection(&m->admit_lock);
 }
 
+/* 功能：把独立 SOCKS5 服务的客户端交给 SSH 会话建立 direct-tcpip 通道，成功返回 0。 */
 int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
                             const char *host, unsigned short port)
 {
@@ -657,6 +657,7 @@ int pf_forward_socks_attach(pf_forward_manager *m, SOCKET socket,
     return 0;
 }
 
+/* 功能：初始化限流令牌桶（满令牌）以及限流/空闲回收的日志时间戳。 */
 static void admit_init(pf_forward_manager *m)
 {
     m->admit_tokens = PF_ADMIT_BURST;
@@ -667,6 +668,7 @@ static void admit_init(pf_forward_manager *m)
     m->idle_closed = 0;
 }
 
+/* 功能：SOCKS 监听线程：accept 客户端、驱动握手、轮询 SSH 打开结果并清理超时或失败的连接。 */
 static unsigned __stdcall socks_thread(void *opaque)
 {
     pf_forward_manager *m = opaque;
@@ -762,6 +764,7 @@ static unsigned __stdcall socks_thread(void *opaque)
     return 0;
 }
 
+/* 功能：关闭 SOCKS 监听套接字并置为 INVALID_SOCKET。 */
 static void socks_listener_close(pf_forward_manager *m)
 {
     if (m->socks_listener != INVALID_SOCKET) {
@@ -770,9 +773,7 @@ static void socks_listener_close(pf_forward_manager *m)
     }
 }
 
-/* The SOCKS thread is joined before this call. A timed-out cancellation may
-   still own tokens: retain those entries until a result is published or the
-   SSH thread is joined during final shutdown. */
+/* 功能：释放 SOCKS 客户端链表；仍在等待 SSH 结果的条目保留到会话关闭并发布结果后再回收。 */
 static void socks_conns_free(pf_forward_manager *m)
 {
     socks_conn **link = &m->socks_conns;
@@ -793,8 +794,7 @@ static void socks_conns_free(pf_forward_manager *m)
     }
 }
 
-/* After pf_ssh_stop() every pending direct-open token has been delivered, so
-   anything still on the external list was never completed. */
+/* 功能：释放外部 SOCKS 客户端链表；SSH 已停止，残留条目视为未完成并直接关闭套接字。 */
 static void ext_conns_free(pf_forward_manager *m)
 {
     socks_conn *c;
@@ -812,6 +812,7 @@ static void ext_conns_free(pf_forward_manager *m)
     }
 }
 
+/* 功能：在指定地址和端口创建非阻塞 SOCKS 监听套接字，失败返回 INVALID_SOCKET。 */
 static SOCKET socks_listen(const char *bind_addr, unsigned short port)
 {
     struct sockaddr_in address;
@@ -840,8 +841,7 @@ static SOCKET socks_listen(const char *bind_addr, unsigned short port)
 /* local -> remote                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Loopback-only by design: a local forward must not expose the machine on a
-   LAN interface unless that was explicitly configured (it is not). */
+/* 功能：仅绑定 127.0.0.1 创建非阻塞本地转发监听套接字，失败返回 INVALID_SOCKET。 */
 static SOCKET local_listen(unsigned short port)
 {
     struct sockaddr_in address;
@@ -866,8 +866,7 @@ static SOCKET local_listen(unsigned short port)
     return s;
 }
 
-/* Session thread: publish the opened direct-tcpip channel on the accepted
-   socket. No negotiation reply is needed, unlike SOCKS. */
+/* 功能：SSH 线程回调：把已打开的 direct-tcpip 通道发布到本地接受的套接字，无需协议回复。 */
 static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
 {
     local_conn *c = event->token;
@@ -914,7 +913,7 @@ static void local_complete(pf_forward_manager *m, const pf_ssh_event *event)
     InterlockedExchange(&c->result, -1);
 }
 
-/* 1 = queued, 0 = retry later (session not ready / queue full), -1 = drop. */
+/* 功能：为本地客户端提交 direct-tcpip 打开请求：1 已排队、0 稍后重试、-1 丢弃。 */
 static int local_submit(pf_forward_manager *m, local_conn *c)
 {
     char host[sizeof(m->slots[0].rule.target_host)];
@@ -943,6 +942,7 @@ static int local_submit(pf_forward_manager *m, local_conn *c)
     return 1;
 }
 
+/* 功能：本地转发监听线程：accept 客户端、限流后提交 SSH 打开请求，并回收完成/超时/失败的连接。 */
 static unsigned __stdcall local_thread(void *opaque)
 {
     pf_forward_manager *m = opaque;
@@ -1053,6 +1053,7 @@ static unsigned __stdcall local_thread(void *opaque)
     return 0;
 }
 
+/* 功能：关闭所有本地监听套接字并清零监听数量。 */
 static void local_listeners_close(pf_forward_manager *m)
 {
     for (unsigned i = 0; i < m->local_listener_count; i++) {
@@ -1063,8 +1064,7 @@ static void local_listeners_close(pf_forward_manager *m)
     m->local_listener_count = 0;
 }
 
-/* The local thread is joined before this call. As with SOCKS, a token whose
-   cancellation timed out is retained until pf_ssh_stop() completes it. */
+/* 功能：释放本地客户端链表；仍在等待 SSH 结果的条目保留到会话关闭并发布结果后再回收。 */
 static void local_conns_free(pf_forward_manager *m)
 {
     local_conn **link = &m->local_conns;
@@ -1085,7 +1085,7 @@ static void local_conns_free(pf_forward_manager *m)
     }
 }
 
-/* Binds listeners for every enabled local row and starts the accept thread. */
+/* 功能：为所有启用的本地转发规则绑定回环监听，并启动接受线程。 */
 static int local_listener_start(pf_forward_manager *m,
                                 const pf_forward_rule *rules, unsigned count)
 {
@@ -1135,8 +1135,7 @@ static int local_listener_start(pf_forward_manager *m,
     return 0;
 }
 
-/* Stops the listener and every handshaking client, then lets the SSH thread
-   cancel its in-flight direct opens before the client list is freed. */
+/* 功能：停止本地监听线程和握手客户端，取消在途打开请求后释放客户端链表。 */
 static void local_listener_stop(pf_forward_manager *m)
 {
     InterlockedExchange(&m->local_retiring, 1);
@@ -1160,6 +1159,7 @@ static void local_listener_stop(pf_forward_manager *m)
     InterlockedExchange(&m->local_retiring, 0);
 }
 
+/* 功能：SSH 会话关闭回调：中止并释放全部中继通道，并清空各规则的绑定端口。 */
 static void session_closing(void *opaque)
 {
     pf_forward_manager *m = opaque;
@@ -1175,14 +1175,13 @@ static void session_closing(void *opaque)
         InterlockedExchange(&m->slots[i].bound, 0);
 }
 
-/* How long this relay may sit byte-idle before session_tick() reclaims it.
-   A channel that never carried a byte is browser speculation; one that did
-   may be a tunnel the user is deliberately holding open. */
+/* 功能：返回该中继的空闲回收时限：从未传过数据的用短时限，传过数据的用长时限。 */
 static ULONGLONG relay_idle_limit(const channel_relay *c)
 {
     return c->moved != 0 ? PF_IDLE_STALL_MS : PF_IDLE_TIMEOUT_MS;
 }
 
+/* 功能：单次推进一条中继：处理关闭与空闲回收，在 SSH 通道和本地队列之间双向搬运数据。 */
 static int pump_channel(pf_forward_manager *m, channel_relay *c)
 {
     const void *readable;
@@ -1282,6 +1281,7 @@ static int pump_channel(pf_forward_manager *m, channel_relay *c)
     return 0;
 }
 
+/* 功能：SSH 会话定时回调：检查规则撤销与空闲超时，推进每条中继并回收已结束的通道。 */
 static int session_tick(void *opaque)
 {
     pf_forward_manager *m = opaque;
@@ -1352,6 +1352,7 @@ static int session_tick(void *opaque)
     return live;
 }
 
+/* 功能：SSH 会话事件回调：分派 direct-tcpip 完成、远端监听绑定和新的入站通道事件。 */
 static void session_event(const pf_ssh_event *event, void *opaque)
 {
     pf_forward_manager *m = opaque;
@@ -1419,6 +1420,7 @@ static void session_event(const pf_ssh_event *event, void *opaque)
     InterlockedIncrement(&m->active);
 }
 
+/* 功能：校验规则集：类型、端口非零、唯一 SOCKS、远端/本地端口冲突和目标主机字符合法性。 */
 static int validate_rules(const pf_rule *rules, unsigned count)
 {
     int socks = 0;
@@ -1464,7 +1466,7 @@ static int validate_rules(const pf_rule *rules, unsigned count)
     return 0;
 }
 
-/* Enabled forward rows become the SSH table, in row order. */
+/* 功能：按行顺序把启用的 forward 规则转换为 SSH 转发表，并记录 SOCKS 规则所在槽位。 */
 static void build_table(const pf_forward_rule *rules, unsigned count,
                         const char *remote_bind, pf_ssh_forward *forwards,
                         unsigned *forward_count, unsigned *forward_index,
@@ -1487,6 +1489,7 @@ static void build_table(const pf_forward_rule *rules, unsigned count,
     }
 }
 
+/* 功能：创建转发管理器：校验规则、初始化 IOCP/SSH、绑定 SOCKS 与本地监听并启动各线程。 */
 int pf_forward_start(pf_forward_manager **out, const pf_ssh_options *options,
                      const pf_rule *rules, unsigned count,
                      const char *remote_bind, const char *socks_bind)
@@ -1588,6 +1591,7 @@ fail:
     return -1;
 }
 
+/* 功能：停止转发管理器：依次停止外部接入、SOCKS/本地线程、SSH 与 IOCP，释放全部中继和资源。 */
 void pf_forward_stop(pf_forward_manager *m)
 {
     channel_relay *c;
@@ -1651,9 +1655,7 @@ void pf_forward_stop(pf_forward_manager *m)
     free(m);
 }
 
-/* Replaces one rule's local target without touching the remote listener.
-   Existing channels keep the target they were opened with. Full rule index
-   (SOCKS rows are rejected). */
+/* 功能：只更新某条 forward 规则的本地目标端口，不影响远端监听；已有通道保留原目标。 */
 int pf_forward_set_rule(pf_forward_manager *m, unsigned rule,
                         unsigned short local_port)
 {
@@ -1670,6 +1672,7 @@ int pf_forward_set_rule(pf_forward_manager *m, unsigned rule,
     return 0;
 }
 
+/* 功能：输出指定规则的状态快照（绑定端口、启停、双向流量、活动/累计连接和最后活动时间）。 */
 int pf_forward_get_rule(pf_forward_manager *m, unsigned index,
                         pf_forward_rule_status *out)
 {
@@ -1700,6 +1703,7 @@ int pf_forward_get_rule(pf_forward_manager *m, unsigned index,
     return 0;
 }
 
+/* 功能：切换某条规则的启用状态，并通过 apply_rules 重建受影响的监听。 */
 int pf_forward_set_enabled(pf_forward_manager *m, unsigned index, int enabled)
 {
     pf_forward_rule rows[PF_CONFIG_MAX_RULES];
@@ -1727,6 +1731,7 @@ int pf_forward_set_enabled(pf_forward_manager *m, unsigned index, int enabled)
     return pf_forward_apply_rules(m, rows, count, remote_bind, socks_bind);
 }
 
+/* 功能：把带启用标志的规则复制为普通规则，再复用 validate_rules 做完整校验。 */
 static int validate_rows(const pf_forward_rule *rules, unsigned count)
 {
     pf_rule plain[PF_CONFIG_MAX_RULES];
@@ -1739,6 +1744,7 @@ static int validate_rows(const pf_forward_rule *rules, unsigned count)
     return validate_rules(plain, count);
 }
 
+/* 功能：比较新规则行与当前槽位是否完全一致（类型、端口、目标主机和启用状态）。 */
 static int row_equals(const pf_forward_rule *rules, unsigned index,
                       const forward_slot *slot)
 {
@@ -1749,8 +1755,7 @@ static int row_equals(const pf_forward_rule *rules, unsigned index,
            (rules[index].enabled != 0) == (slot->enabled != 0);
 }
 
-/* keep_bound is set when only the local target changed: the remote listener
-   stays as it is and no BOUND event will arrive to restore the port. */
+/* 功能：重置规则槽位的统计和撤销代次；仅本地目标变化（keep_bound）时保留绑定端口。 */
 static void slot_reset(forward_slot *slot, int keep_bound)
 {
     InterlockedIncrement(&slot->revoke);
@@ -1763,8 +1768,7 @@ static void slot_reset(forward_slot *slot, int keep_bound)
         InterlockedExchange(&slot->bound, 0);
 }
 
-/* Stops the listener and every handshaking client, then lets the SSH thread
-   cancel its in-flight direct opens before the client list is freed. */
+/* 功能：停止 SOCKS 监听线程和握手客户端，取消在途打开请求后释放客户端链表。 */
 static void socks_listener_stop(pf_forward_manager *m)
 {
     InterlockedExchange(&m->socks_retiring, 1);
@@ -1787,6 +1791,7 @@ static void socks_listener_stop(pf_forward_manager *m)
     InterlockedExchange(&m->socks_retiring, 0);
 }
 
+/* 功能：不重连地应用整套规则：只重建发生变化的远端转发表、SOCKS 监听和本地监听。 */
 int pf_forward_apply_rules(pf_forward_manager *m,
                            const pf_forward_rule *rules, unsigned count,
                            const char *remote_bind, const char *socks_bind)
@@ -1956,6 +1961,7 @@ int pf_forward_apply_rules(pf_forward_manager *m,
     return 0;
 }
 
+/* 功能：在底层 SSH 会话上执行远程命令，输出通过回调返回。 */
 int pf_forward_exec(pf_forward_manager *m, const char *command,
                     pf_ssh_exec_cb cb, void *opaque)
 {
@@ -1964,21 +1970,25 @@ int pf_forward_exec(pf_forward_manager *m, const char *command,
     return pf_ssh_exec(m->ssh, command, cb, opaque);
 }
 
+/* 功能：返回管理器持有的 SSH 会话指针，管理器为空时返回 NULL。 */
 pf_ssh *pf_forward_ssh(pf_forward_manager *m)
 {
     return m != NULL ? m->ssh : NULL;
 }
 
+/* 功能：查询底层 SSH 会话状态，并把详情写入调用方缓冲区。 */
 pf_ssh_state pf_forward_state(pf_forward_manager *m, char *detail, size_t capacity)
 {
     return pf_ssh_get_state(m != NULL ? m->ssh : NULL, detail, capacity);
 }
 
+/* 功能：获取底层 SSH 会话的信息快照。 */
 void pf_forward_get_info(pf_forward_manager *m, pf_ssh_info *out)
 {
     pf_ssh_get_info(m != NULL ? m->ssh : NULL, out);
 }
 
+/* 功能：返回指定规则当前绑定的端口，0 表示未绑定。 */
 unsigned pf_forward_bound_port(pf_forward_manager *m, unsigned rule)
 {
     if (m == NULL || rule >= m->count)
@@ -1986,6 +1996,7 @@ unsigned pf_forward_bound_port(pf_forward_manager *m, unsigned rule)
     return (unsigned)InterlockedCompareExchange(&m->slots[rule].bound, 0, 0);
 }
 
+/* 功能：返回 SOCKS 监听端口，0 表示当前未启用。 */
 unsigned pf_forward_socks_port(pf_forward_manager *m)
 {
     if (m == NULL)
@@ -1993,11 +2004,13 @@ unsigned pf_forward_socks_port(pf_forward_manager *m)
     return (unsigned)InterlockedCompareExchange(&m->socks_port, 0, 0);
 }
 
+/* 功能：返回当前活动的中继通道总数。 */
 unsigned pf_forward_active(pf_forward_manager *m)
 {
     return m != NULL ? (unsigned)InterlockedCompareExchange(&m->active, 0, 0) : 0;
 }
 
+/* 功能：输出独立 SOCKS5 服务的活动连接数与双向字节统计。 */
 int pf_forward_socks_stats(pf_forward_manager *m, unsigned *active,
                            unsigned long long *to_target,
                            unsigned long long *to_client)

@@ -16,11 +16,13 @@
 /* small string helpers                                               */
 /* ------------------------------------------------------------------ */
 
+/* 功能：把 ASCII 大写字母转为小写，其他字符原样返回。 */
 static int ascii_lower(int c)
 {
     return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c;
 }
 
+/* 功能：大小写不敏感地比较指定长度的字符串 a 与以 NUL 结尾的字符串 b。 */
 static int ci_eq(const char *a, size_t a_len, const char *b)
 {
     size_t i, b_len = strlen(b);
@@ -34,6 +36,7 @@ static int ci_eq(const char *a, size_t a_len, const char *b)
     return 1;
 }
 
+/* 功能：复制指定长度的字节区间并补 NUL，返回新分配的字符串。 */
 static char *dup_range(const char *s, size_t n)
 {
     char *out = malloc(n + 1);
@@ -45,6 +48,7 @@ static char *dup_range(const char *s, size_t n)
     return out;
 }
 
+/* 功能：复制子串并去掉首尾空格、制表符和回车，返回新分配的字符串。 */
 static char *trimmed(const char *s, size_t n)
 {
     const char *b = s, *e = s + n;
@@ -60,6 +64,7 @@ static char *trimmed(const char *s, size_t n)
 /* minimal INI reader over an in-memory UTF-8 document                */
 /* ------------------------------------------------------------------ */
 
+/* 功能：在内存 INI 文本中查找指定节下键的值，返回去掉首尾空白的新字符串；未找到返回 NULL。 */
 static char *ini_get(const char *text, const char *section, const char *key)
 {
     const char *p = text;
@@ -109,7 +114,7 @@ static char *ini_get(const char *text, const char *section, const char *key)
 /* file I/O and encoding                                              */
 /* ------------------------------------------------------------------ */
 
-/* Returns 0 on success, 1 if the file does not exist, -1 on error. */
+/* 功能：读取整个文件到内存（上限 1 MiB）；0 成功、1 文件不存在、-1 其他错误。 */
 static int read_whole_file(const wchar_t *path, unsigned char **out,
                            size_t *out_len)
 {
@@ -157,7 +162,7 @@ static int read_whole_file(const wchar_t *path, unsigned char **out,
     return 0;
 }
 
-/* UTF-16 (either endianness) -> UTF-8. */
+/* 功能：把指定字节序的 UTF-16 数据转换为 UTF-8 字符串，长度非偶数时失败。 */
 static char *utf16_to_utf8(const unsigned char *raw, size_t len, int big_endian)
 {
     size_t chars, i;
@@ -196,7 +201,7 @@ static char *utf16_to_utf8(const unsigned char *raw, size_t len, int big_endian)
     return out;
 }
 
-/* ANSI (system code page) -> UTF-8. */
+/* 功能：把系统 ANSI 代码页数据转换为 UTF-8 字符串。 */
 static char *acp_to_utf8(const unsigned char *raw, size_t len)
 {
     wchar_t *wide;
@@ -232,6 +237,7 @@ static char *acp_to_utf8(const unsigned char *raw, size_t len)
     return out;
 }
 
+/* 功能：根据 BOM 识别 UTF-8/UTF-16LE/UTF-16BE，无 BOM 时按系统 ACP 解码，统一输出 UTF-8。 */
 static char *decode_ini(const unsigned char *raw, size_t len)
 {
     if (len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
@@ -247,6 +253,7 @@ static char *decode_ini(const unsigned char *raw, size_t len)
 /* field helpers                                                      */
 /* ------------------------------------------------------------------ */
 
+/* 功能：把字符串安全复制到固定大小缓冲区，超长截断并保证 NUL 结尾。 */
 static void set_string(char *dst, size_t dst_cb, const char *value)
 {
     size_t n;
@@ -264,6 +271,7 @@ static void set_string(char *dst, size_t dst_cb, const char *value)
     dst[n] = '\0';
 }
 
+/* 功能：解析 1–65535 范围内的端口号，非法或越界时返回 0。 */
 static unsigned short parse_port(const char *s)
 {
     char *end = NULL;
@@ -277,11 +285,13 @@ static unsigned short parse_port(const char *s)
     return (unsigned short)v;
 }
 
+/* 功能：解析布尔值：仅字符串以 '1' 开头时为真。 */
 static int parse_bool(const char *s)
 {
     return (s != NULL && *s == '1') ? 1 : 0;
 }
 
+/* 功能：释放旧 SSH 密码并接管新的 UTF-8 字符串；空串按“无密码”处理。 */
 static void set_password(pf_config *cfg, char *utf8_owned)
 {
     if (cfg->password != NULL) {
@@ -296,6 +306,7 @@ static void set_password(pf_config *cfg, char *utf8_owned)
     cfg->password = utf8_owned;
 }
 
+/* 功能：释放旧 SOCKS 服务密码并接管新的 UTF-8 字符串；空串按“无密码”处理。 */
 static void set_socks_password(pf_config *cfg, char *utf8_owned)
 {
     if (cfg->socks_server_password != NULL) {
@@ -311,6 +322,7 @@ static void set_socks_password(pf_config *cfg, char *utf8_owned)
     cfg->socks_server_password = utf8_owned;
 }
 
+/* 功能：解密旧版 RC4 十六进制密码，转为 UTF-8 后设为 SSH 密码。 */
 static void load_legacy_password(pf_config *cfg, const char *hex)
 {
     char *plain;
@@ -330,6 +342,7 @@ static void load_legacy_password(pf_config *cfg, const char *hex)
         set_password(cfg, utf8);
 }
 
+/* 功能：用 DPAPI 解出 v2 格式的 SSH 密码；解密失败时置 password_lost 标记。 */
 static void load_v2_password(pf_config *cfg, const char *b64)
 {
     unsigned char *plain = NULL;
@@ -350,6 +363,7 @@ static void load_v2_password(pf_config *cfg, const char *b64)
         set_password(cfg, utf8);
 }
 
+/* 功能：用 DPAPI 解出 SOCKS 服务密码，失败时保持无密码。 */
 static void load_socks_password(pf_config *cfg, const char *b64)
 {
     unsigned char *plain = NULL;
@@ -372,6 +386,7 @@ static void load_socks_password(pf_config *cfg, const char *b64)
 /* public API                                                         */
 /* ------------------------------------------------------------------ */
 
+/* 功能：将配置重置为默认值（端口 22、自动重连、主题、字体、SOCKS 默认地址等）。 */
 void pf_config_init(pf_config *cfg)
 {
     if (cfg == NULL)
@@ -391,6 +406,7 @@ void pf_config_init(pf_config *cfg)
     cfg->socks_server_port = 1080;
 }
 
+/* 功能：拼接可执行文件所在目录下的 cfg.ini 作为默认配置路径。 */
 int pf_config_default_path(wchar_t *dst, size_t dst_cch)
 {
     wchar_t dir[MAX_PATH];
@@ -400,6 +416,7 @@ int pf_config_default_path(wchar_t *dst, size_t dst_cch)
     return pf_path_join(dst, dst_cch, dir, L"cfg.ini");
 }
 
+/* 功能：校验参数并追加一条规则（本地转发可指定目标主机），成功返回 0。 */
 int pf_config_add_rule_ex(pf_config *cfg, pf_rule_kind kind,
                           unsigned short remote_port, unsigned short local_port,
                           const char *target_host)
@@ -429,12 +446,14 @@ int pf_config_add_rule_ex(pf_config *cfg, pf_rule_kind kind,
     return 0;
 }
 
+/* 功能：按默认目标主机追加一条规则，兼容旧版调用方式。 */
 int pf_config_add_rule(pf_config *cfg, pf_rule_kind kind,
                        unsigned short remote_port, unsigned short local_port)
 {
     return pf_config_add_rule_ex(cfg, kind, remote_port, local_port, NULL);
 }
 
+/* 功能：删除指定下标的规则，并把后续规则前移。 */
 int pf_config_remove_rule(pf_config *cfg, int index)
 {
     if (cfg == NULL || index < 0 || index >= cfg->rule_count)
@@ -447,6 +466,7 @@ int pf_config_remove_rule(pf_config *cfg, int index)
     return 0;
 }
 
+/* 功能：校验新参数并替换指定下标的规则，成功返回 0。 */
 int pf_config_set_rule(pf_config *cfg, int index, pf_rule_kind kind,
                        unsigned short remote_port, unsigned short local_port,
                        const char *target_host)
@@ -476,6 +496,7 @@ int pf_config_set_rule(pf_config *cfg, int index, pf_rule_kind kind,
     return 0;
 }
 
+/* 功能：读取并解析 INI：先清空配置，再填充字段、密码和规则；文件不存在时保留默认值。 */
 int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
 {
     unsigned char *raw = NULL;
@@ -730,6 +751,7 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
     return 0;
 }
 
+/* 功能：按 printf 格式向文件写一行，失败返回 -1。 */
 static int write_line(FILE *f, const char *fmt, ...)
 {
     va_list ap;
@@ -741,6 +763,7 @@ static int write_line(FILE *f, const char *fmt, ...)
     return (rc >= 0) ? 0 : -1;
 }
 
+/* 功能：用 DPAPI 加密密码后以 UTF-8 BOM 写入临时 INI，再原子替换目标文件。 */
 int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
 {
     wchar_t tmp_path[1024 + 8];
@@ -896,6 +919,7 @@ out:
     return rc;
 }
 
+/* 功能：清零并释放配置中的密码字段，最后清零整个配置结构。 */
 void pf_config_free(pf_config *cfg)
 {
     if (cfg == NULL)

@@ -10,6 +10,7 @@ static const char k_entropy[] = "PortForwardNative/v2";
 static const char b64_alphabet[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+/* 功能：把二进制数据编码为以 NUL 结尾的 Base64 字符串，返回堆分配结果。 */
 static char *b64_encode(const unsigned char *in, size_t len)
 {
     size_t out_len = ((len + 2) / 3) * 4;
@@ -35,6 +36,7 @@ static char *b64_encode(const unsigned char *in, size_t len)
     return out;
 }
 
+/* 功能：把单个 Base64 字符转为数值，非法字符返回 -1。 */
 static int b64_value(char c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -45,6 +47,7 @@ static int b64_value(char c)
     return -1;
 }
 
+/* 功能：把 Base64 字符串解码为二进制数据，返回堆分配缓冲区并输出长度。 */
 static unsigned char *b64_decode(const char *in, size_t *out_len)
 {
     size_t len = strlen(in), i, o = 0;
@@ -90,6 +93,7 @@ static unsigned char *b64_decode(const char *in, size_t *out_len)
     return out;
 }
 
+/* 功能：用 DPAPI 加密数据（绑定当前用户/机器）并输出 Base64 文本；成功返回 0。 */
 int pf_dpapi_protect(const void *in, size_t in_len, char **out_b64)
 {
     DATA_BLOB data_in, entropy, data_out;
@@ -120,6 +124,7 @@ int pf_dpapi_protect(const void *in, size_t in_len, char **out_b64)
     return rc;
 }
 
+/* 功能：把 Base64 文本解码并用 DPAPI 解密，返回堆分配的明文缓冲区；成功返回 0。 */
 int pf_dpapi_unprotect(const char *b64, unsigned char **out, size_t *out_len)
 {
     unsigned char *raw;
@@ -162,6 +167,7 @@ int pf_dpapi_unprotect(const char *b64, unsigned char **out, size_t *out_len)
     return rc;
 }
 
+/* 功能：用 SecureZeroMemory 擦除敏感内存，避免被编译器优化掉。 */
 void pf_secure_zero(void *p, size_t n)
 {
     if (p != NULL && n != 0)

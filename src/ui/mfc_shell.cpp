@@ -26,10 +26,9 @@ namespace {
 
 HANDLE g_mutex;
 
-/* Same rule as src/main.c: the second instance raises the first one.
-   AfxRegisterWndClass generates the frame class name, so the frame is looked
-   up by its title (both shells use PF_UI_WINDOW_TITLE) and by the old class
-   name for a Win32 instance that is already running. */
+/* 功能：单实例检查，规则与 src/main.c 相同：第二个实例负责唤起第一个实例。
+   由于 AfxRegisterWndClass 自动生成框架类名，这里按标题（两个外壳都使用
+   PF_UI_WINDOW_TITLE）查找框架窗口，并兼容按旧窗口类名查找已运行的 Win32 实例。 */
 int claim_single_instance(void)
 {
     HANDLE mutex =
@@ -70,8 +69,10 @@ int claim_single_instance(void)
 class CMainFrame : public CFrameWnd
 {
 public:
+    /* 功能：构造函数，初始化内容窗口句柄为空。 */
     CMainFrame() : m_ui(NULL) {}
 
+    /* 功能：返回承载原有界面代码的内容子窗口句柄。 */
     HWND ui_window(void) const { return m_ui; }
 
 protected:
@@ -98,9 +99,8 @@ BEGIN_MESSAGE_MAP(CMainFrame, CFrameWnd)
     ON_MESSAGE(WM_DPICHANGED, OnDpiChanged)
 END_MESSAGE_MAP()
 
-/* CFrameWnd always asks for WS_EX_CLIENTEDGE, which would shrink the client
-   area by 2 pixels on every side and draw a sunken border around the content
-   window. The Win32 shell has neither. */
+/* 功能：创建窗口前去掉了 CFrameWnd 默认追加的 WS_EX_CLIENTEDGE，
+   否则客户区四周会缩进 2 像素并在内容窗口外画出凹陷边框，与 Win32 外壳不一致。 */
 BOOL CMainFrame::PreCreateWindow(CREATESTRUCT &cs)
 {
     if (!CFrameWnd::PreCreateWindow(cs))
@@ -109,6 +109,7 @@ BOOL CMainFrame::PreCreateWindow(CREATESTRUCT &cs)
     return TRUE;
 }
 
+/* 功能：创建填充整个客户区的内容子窗口，由原有 ui_main.c 负责绘制与输入。 */
 int CMainFrame::OnCreate(LPCREATESTRUCT create)
 {
     if (CFrameWnd::OnCreate(create) == -1)
@@ -125,6 +126,7 @@ int CMainFrame::OnCreate(LPCREATESTRUCT create)
     return 0;
 }
 
+/* 功能：框架尺寸变化时把内容子窗口调整为铺满新客户区。 */
 void CMainFrame::OnSize(UINT type, int cx, int cy)
 {
     CFrameWnd::OnSize(type, cx, cy);
@@ -133,8 +135,8 @@ void CMainFrame::OnSize(UINT type, int cx, int cy)
                        SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-/* Keyboard input belongs to the content window; the frame only gets focus
-   when the window is activated. */
+/* 功能：键盘输入归内容窗口所有；只有窗口被激活时框架才会获得焦点，
+   此时把焦点转交给内容窗口。 */
 void CMainFrame::OnSetFocus(CWnd *old)
 {
     if (m_ui != NULL)
@@ -143,13 +145,13 @@ void CMainFrame::OnSetFocus(CWnd *old)
         CFrameWnd::OnSetFocus(old);
 }
 
-/* Same numbers as the Win32 shell; the minimum is clamped to the work area so
-   small screens can still show the whole window. */
+/* 功能：设置最小跟踪尺寸，数值与 Win32 外壳相同，并按工作区收缩以适应小屏幕。 */
 void CMainFrame::OnGetMinMaxInfo(MINMAXINFO *info)
 {
     pf_ui_min_track_size(m_hWnd, &info->ptMinTrackSize);
 }
 
+/* 功能：关闭窗口前询问（最小化到托盘或退出），用户确认退出时关闭应用并销毁窗口。 */
 void CMainFrame::OnClose()
 {
     if (pf_ui_close_ask() == PF_UI_CLOSE_QUIT) {
@@ -158,7 +160,8 @@ void CMainFrame::OnClose()
     }
 }
 
-/* Child windows never receive WM_DPICHANGED, so the new DPI is pushed down. */
+/* 功能：处理框架窗口的 DPI 变化：子窗口收不到 WM_DPICHANGED，
+   因此把新 DPI 传递给界面代码，并按建议尺寸重新定位窗口。 */
 LRESULT CMainFrame::OnDpiChanged(WPARAM wparam, LPARAM lparam)
 {
     RECT *suggested = (RECT *)lparam;
@@ -180,6 +183,8 @@ public:
 
 CMfcShellApp theApp;
 
+/* 功能：应用入口：单实例检查、注册界面窗口类、按 DPI 计算尺寸、创建主框架、
+   初始化应用层并显示窗口。 */
 BOOL CMfcShellApp::InitInstance()
 {
     INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
@@ -273,6 +278,7 @@ BOOL CMfcShellApp::InitInstance()
     return TRUE;
 }
 
+/* 功能：退出时关闭并清零单实例互斥量句柄。 */
 int CMfcShellApp::ExitInstance()
 {
     if (g_mutex != NULL) {

@@ -7,6 +7,7 @@
 #define PF_CP_ACP 0
 #define PF_CP_UTF8 65001
 
+/* 功能：按指定代码页将字符串转换为 UTF-8，并返回由堆分配的副本。 */
 static char *cp_to_utf8_dup(const char *src, UINT cp)
 {
     wchar_t *wide;
@@ -42,11 +43,13 @@ static char *cp_to_utf8_dup(const char *src, UINT cp)
     return out;
 }
 
+/* 功能：将系统 ANSI 代码页字符串转换为 UTF-8，并返回堆分配的副本。 */
 char *pf_acp_to_utf8_dup(const char *src)
 {
     return cp_to_utf8_dup(src, PF_CP_ACP);
 }
 
+/* 功能：复制 UTF-8 字符串到堆内存，调用方负责释放。 */
 char *pf_utf8_dup(const char *src)
 {
     size_t n;
@@ -61,6 +64,7 @@ char *pf_utf8_dup(const char *src)
     return out;
 }
 
+/* 功能：将宽字符串转换为系统 ANSI 代码页，并返回堆分配的副本。 */
 char *pf_wide_to_acp_dup(const wchar_t *src)
 {
     char *out;
@@ -80,6 +84,7 @@ char *pf_wide_to_acp_dup(const wchar_t *src)
     return out;
 }
 
+/* 功能：通过 Win32 读取文本文件，将内容和长度返回给调用方。 */
 int pf_read_text_file(const wchar_t *path, char **out, size_t *out_len)
 {
     HANDLE h;
@@ -121,6 +126,7 @@ int pf_read_text_file(const wchar_t *path, char **out, size_t *out_len)
     return 0;
 }
 
+/* 功能：把 UTF-8 字符串转换为宽字符串并写入调用方缓冲区；非法编码或截断返回 -1。 */
 int pf_utf8_to_wide(const char *src, wchar_t *dst, size_t dst_cch)
 {
     int n;
@@ -137,6 +143,7 @@ int pf_utf8_to_wide(const char *src, wchar_t *dst, size_t dst_cch)
     return (n > 0) ? 0 : -1;
 }
 
+/* 功能：把宽字符串转换为 UTF-8 并写入调用方缓冲区；截断或失败返回 -1。 */
 int pf_wide_to_utf8(const wchar_t *src, char *dst, size_t dst_cb)
 {
     int n;
@@ -152,6 +159,7 @@ int pf_wide_to_utf8(const wchar_t *src, char *dst, size_t dst_cb)
     return (n > 0) ? 0 : -1;
 }
 
+/* 功能：把 UTF-8 字符串转换为堆分配的宽字符串，调用方负责释放。 */
 wchar_t *pf_utf8_to_wide_dup(const char *src)
 {
     wchar_t *out;
@@ -172,6 +180,7 @@ wchar_t *pf_utf8_to_wide_dup(const char *src)
     return out;
 }
 
+/* 功能：把宽字符串转换为堆分配的 UTF-8 字符串，调用方负责释放。 */
 char *pf_wide_to_utf8_dup(const wchar_t *src)
 {
     char *out;
@@ -191,6 +200,7 @@ char *pf_wide_to_utf8_dup(const wchar_t *src)
     return out;
 }
 
+/* 功能：获取当前可执行文件所在目录（不含末尾分隔符），写入调用方缓冲区。 */
 int pf_exe_dir(wchar_t *dst, size_t dst_cch)
 {
     DWORD n;
@@ -210,6 +220,7 @@ int pf_exe_dir(wchar_t *dst, size_t dst_cch)
     return 0;
 }
 
+/* 功能：把目录和文件名拼接为完整路径（自动补分隔符），缓冲区不足返回 -1。 */
 int pf_path_join(wchar_t *dst, size_t dst_cch, const wchar_t *dir,
                  const wchar_t *name)
 {

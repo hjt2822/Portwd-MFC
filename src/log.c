@@ -14,6 +14,7 @@ static pf_log_sink g_sink = NULL;
 static void *g_sink_ctx = NULL;
 static pf_log_level g_min_level = PF_LOG_INFO;
 
+/* 功能：INIT_ONCE 回调：初始化保护日志文件的临界区。 */
 static BOOL CALLBACK init_lock(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
     (void)once;
@@ -23,11 +24,13 @@ static BOOL CALLBACK init_lock(PINIT_ONCE once, PVOID param, PVOID *ctx)
     return TRUE;
 }
 
+/* 功能：确保临界区只初始化一次（线程安全地延迟初始化）。 */
 static void ensure_lock(void)
 {
     InitOnceExecuteOnce(&g_once, init_lock, NULL, NULL);
 }
 
+/* 功能：返回日志级别的短名称（DEBUG/INFO/WARN/ERROR）。 */
 const char *pf_log_level_name(pf_log_level level)
 {
     switch (level) {
@@ -39,6 +42,7 @@ const char *pf_log_level_name(pf_log_level level)
     }
 }
 
+/* 功能：日志文件超过大小上限时先删除旧备份，再把它重命名为 .1。 */
 static void rotate_if_needed(const wchar_t *path)
 {
     WIN32_FILE_ATTRIBUTE_DATA fad;
@@ -57,6 +61,7 @@ static void rotate_if_needed(const wchar_t *path)
     MoveFileW(path, old_path);
 }
 
+/* 功能：按需轮转后以追加模式打开日志文件，新文件写入 UTF-8 BOM；成功返回 0。 */
 int pf_log_open(const wchar_t *path)
 {
     FILE *f;
@@ -91,6 +96,7 @@ int pf_log_open(const wchar_t *path)
     return 0;
 }
 
+/* 功能：在程序所在目录打开默认日志文件 portfwd.log。 */
 int pf_log_open_default(void)
 {
     wchar_t dir[MAX_PATH];
@@ -103,6 +109,7 @@ int pf_log_open_default(void)
     return pf_log_open(path);
 }
 
+/* 功能：关闭当前日志文件（可在锁内安全地重复调用）。 */
 void pf_log_close(void)
 {
     ensure_lock();
@@ -114,6 +121,7 @@ void pf_log_close(void)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：设置额外的日志回调（例如界面日志面板）及其上下文。 */
 void pf_log_set_sink(pf_log_sink sink, void *ctx)
 {
     ensure_lock();
@@ -123,6 +131,7 @@ void pf_log_set_sink(pf_log_sink sink, void *ctx)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：设置最低输出级别，低于该级别的日志会被丢弃。 */
 void pf_log_set_level(pf_log_level min_level)
 {
     ensure_lock();
@@ -131,6 +140,7 @@ void pf_log_set_level(pf_log_level min_level)
     LeaveCriticalSection(&g_lock);
 }
 
+/* 功能：格式化一条带时间戳和级别的日志，写入文件、调试输出并调用回调。 */
 void pf_log_write(pf_log_level level, const char *fmt, ...)
 {
     SYSTEMTIME st;

@@ -23,22 +23,25 @@ static const struct keyword_rule keywords[] = {
     {"OK", PF_HL_SUCCESS}
 };
 
-/* Keep column coordinates throughout; do not convert Unicode to byte offsets. */
+/* 功能：按列坐标读取单元格的首个 Unicode 字符（空单元格返回空格）；全程使用列号而非字节偏移。 */
 static uint32_t character(const VTermScreenCell *cells, int col)
 {
     return cells[col].chars[0] ? cells[col].chars[0] : ' ';
 }
 
+/* 功能：判断字符是否为空格或制表符。 */
 static int is_space(uint32_t ch)
 {
     return ch == ' ' || ch == '\t';
 }
 
+/* 功能：判断字符是否为十进制数字。 */
 static int is_digit(uint32_t ch)
 {
     return ch >= '0' && ch <= '9';
 }
 
+/* 功能：判断字符是否构成单词（字母、数字、下划线或非 ASCII 字符）。 */
 static int is_word(uint32_t ch)
 {
     /* Treat non-ASCII letters/marks conservatively as word constituents too. */
@@ -46,6 +49,7 @@ static int is_word(uint32_t ch)
            is_digit(ch) || ch == '_' || ch >= 128;
 }
 
+/* 功能：比较指定列区间与 ASCII 文本是否相等，可选忽略大小写；遇到宽字符或长度不符即失败。 */
 static int token_equals(const VTermScreenCell *cells, struct token token,
                         const char *text, int fold_case)
 {
@@ -62,6 +66,7 @@ static int token_equals(const VTermScreenCell *cells, struct token token,
     return *text == '\0';
 }
 
+/* 功能：判断区间内容是否全部为单列十进制数字。 */
 static int digits(const VTermScreenCell *cells, struct token token)
 {
     int col;
@@ -73,6 +78,7 @@ static int digits(const VTermScreenCell *cells, struct token token)
     return 1;
 }
 
+/* 功能：识别行首 10 列的 Unix 权限串（如 -rwxr-xr-x），合法时返回 1。 */
 static int permissions(const VTermScreenCell *cells, int cols)
 {
     static const char *const allowed[] = {
@@ -93,6 +99,7 @@ static int permissions(const VTermScreenCell *cells, int cols)
     return 1;
 }
 
+/* 功能：校验 ls -l 输出中的月份、日期和时间字段是否合法。 */
 static int valid_date(const VTermScreenCell *cells, const struct token *fields)
 {
     static const char *const months[] = {
@@ -127,7 +134,7 @@ static int valid_date(const VTermScreenCell *cells, const struct token *fields)
     return 0;
 }
 
-/* A recognized listing owns the line, even for an ordinary, uncolored file. */
+/* 功能：尝试把整行识别为 ls -l 文件列表；成功时按目录/链接/可执行文件为文件名着色并返回 1。 */
 static int highlight_listing(const VTermScreenCell *cells, int cols,
                               pf_highlight_role *roles)
 {
@@ -185,6 +192,7 @@ static int highlight_listing(const VTermScreenCell *cells, int cols,
     return 1;
 }
 
+/* 功能：为一整行终端文本计算高亮角色：优先识别文件列表，否则高亮 ERROR/WARN/OK 等关键词。 */
 void pf_highlight_line(const VTermScreenCell *cells, int cols,
                        pf_highlight_role *roles)
 {

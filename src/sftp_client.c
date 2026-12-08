@@ -14,9 +14,13 @@ static volatile LONG cancelled, answer;
 static int pending;
 static char request_path[PF_SFTP_PATH];
 static wchar_t request_local[32768];
+/* 功能：检查停止事件及全局取消标志，判断 SFTP 操作是否应停止。 */
 static int stopped(HANDLE stop) { return WaitForSingleObject(stop, 0) == WAIT_OBJECT_0 || InterlockedCompareExchange(&cancelled,0,0); }
+/* 功能：在线程锁保护下更新界面状态详情文本。 */
 static void notice(const char *text) { EnterCriticalSection(&lock); snprintf(view.detail,sizeof(view.detail),"%s",text); LeaveCriticalSection(&lock); }
+/* 功能：在线程锁保护下更新文件传输的已完成量和总量。 */
 static void progress(unsigned long long done, unsigned long long total) { EnterCriticalSection(&lock); view.done=done; view.total=total; LeaveCriticalSection(&lock); }
+/* 功能：提示用户确认覆盖远端文件，并等待确认或取消；仅肯定答复返回真。 */
 static int confirm(HANDLE stop) {
     InterlockedExchange(&answer,0);
     EnterCriticalSection(&lock); view.overwrite=1; LeaveCriticalSection(&lock);
@@ -24,6 +28,7 @@ static int confirm(HANDLE stop) {
     EnterCriticalSection(&lock); view.overwrite=0; LeaveCriticalSection(&lock);
     return !stopped(stop) && InterlockedCompareExchange(&answer,0,0)==1;
 }
+/* 功能：读取远端目录并将至多 PF_SFTP_MAX_ENTRIES 项写入共享快照。 */
 static int list(sftp_session s, HANDLE stop, const char *path) {
     char *canonical=sftp_canonicalize_path(s,path);
     sftp_dir dir;
@@ -55,6 +60,8 @@ static int list(sftp_session s, HANDLE stop, const char *path) {
 end:
     free(rows); sftp_closedir(dir); ssh_string_free_char(canonical); return rc;
 }
+/* 功能：在本地与远端之间上传或下载普通文件，报告传输进度并响应取消；
+   下载先写临时文件再替换目标，上传覆盖既有文件前需用户确认。 */
 static int transfer(sftp_session s,HANDLE stop,int upload,const char *remote,const wchar_t *local) {
     HANDLE disk=INVALID_HANDLE_VALUE;
     sftp_file file=NULL;
@@ -140,6 +147,7 @@ end:
     if (temp_created) DeleteFileW(temp);
     return rc;
 }
+/* 功能：作为 SSH 独占服务运行 SFTP 子系统，处理目录与文件操作请求直至停止或断线。 */
 static void service(ssh_session session,void *stop_event,void *ctx) {
     HANDLE stop=(HANDLE)stop_event;
     sftp_session s;
@@ -174,12 +182,16 @@ static void service(ssh_session session,void *stop_event,void *ctx) {
     sftp_free(s);
     EnterCriticalSection(&lock); view.connected=0; view.busy=0; LeaveCriticalSection(&lock);
 }
+/* 功能：将 SSH 连接状态变化写入 SFTP 界面详情。 */
 static void connection_state(pf_ssh_state state,const char *detail,void *ctx) {
     (void)ctx;
     if(state==PF_SSH_CONNECTING || state==PF_SSH_AUTHENTICATING || state==PF_SSH_RETRYING || state==PF_SSH_FATAL) notice(detail);
 }
+/* 功能：初始化 SFTP 全局临界区和操作唤醒事件。 */
 void pf_sftp_initialize(void) { InitializeCriticalSection(&lock); wake=CreateEventW(NULL,FALSE,FALSE,NULL); }
+/* 功能：断开 SFTP 会话并释放唤醒事件和全局临界区。 */
 void pf_sftp_destroy(void) { pf_sftp_disconnect(); CloseHandle(wake); DeleteCriticalSection(&lock); }
+/* 功能：重置 SFTP 视图状态并启动带独占服务回调的 SSH 连接。 */
 int pf_sftp_connect(const pf_ssh_options *opt) {
     pf_ssh_callbacks cb={0};
     if(client) return -1;
@@ -194,13 +206,16 @@ int pf_sftp_connect(const pf_ssh_options *opt) {
     InterlockedExchange(&cancelled,0); cb.run_service=service; cb.on_state=connection_state;
     return pf_ssh_start(&client,opt,&cb,NULL);
 }
+/* 功能：取消当前 SFTP 操作、停止 SSH 客户端并重置共享界面状态。 */
 void pf_sftp_disconnect(void) {
     pf_sftp_cancel(); if(client) { pf_ssh_stop(client); client=NULL; }
     EnterCriticalSection(&lock); pending=0; view.connected=0; view.busy=0; view.overwrite=0; view.count=0; view.path[0]=0; view.sequence++; strcpy(view.detail,"SFTP 已断开"); LeaveCriticalSection(&lock);
 }
+/* 功能：在线程锁保护下复制当前完整 SFTP 状态快照。 */
 void pf_sftp_get_snapshot(pf_sftp_snapshot *out) {
     EnterCriticalSection(&lock); *out=view; LeaveCriticalSection(&lock);
 }
+/* 功能：按序号、计数、连接状态或强制标志决定是否复制目录项，并始终刷新状态字段。 */
 int pf_sftp_refresh_snapshot(pf_sftp_snapshot *out, int force_entries) {
     int changed;
     EnterCriticalSection(&lock);
@@ -211,6 +226,7 @@ int pf_sftp_refresh_snapshot(pf_sftp_snapshot *out, int force_entries) {
     LeaveCriticalSection(&lock);
     return changed;
 }
+/* 功能：校验并排队一个目录读取、下载或上传请求，复制其路径参数后唤醒服务线程。 */
 int pf_sftp_request(int kind,const char *remote,const wchar_t *local) {
     int rc=-1;
     if(kind<1 || kind>3 || !remote || !remote[0] || strlen(remote)>=PF_SFTP_PATH || (kind>1 && (!local || wcslen(local)>=32768))) return -1;
@@ -222,5 +238,7 @@ int pf_sftp_request(int kind,const char *remote,const wchar_t *local) {
     }
     LeaveCriticalSection(&lock); if(!rc) SetEvent(wake); return rc;
 }
+/* 功能：设置全局取消标志并唤醒等待中的 SFTP 服务线程。 */
 void pf_sftp_cancel(void) { InterlockedExchange(&cancelled,1); SetEvent(wake); }
+/* 功能：提交覆盖确认结果并唤醒等待确认的 SFTP 操作。 */
 void pf_sftp_confirm(int yes) { InterlockedExchange(&answer,yes?1:2); SetEvent(wake); }

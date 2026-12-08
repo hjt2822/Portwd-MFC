@@ -113,6 +113,7 @@ struct pf_ssh {
 static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static int g_init_rc = -1;
 
+/* 功能：通过一次性初始化回调初始化 libssh 全局状态并保存结果。 */
 static BOOL CALLBACK init_libssh(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
     (void)once;
@@ -126,6 +127,7 @@ static BOOL CALLBACK init_libssh(PINIT_ONCE once, PVOID param, PVOID *ctx)
 /* state reporting                                                    */
 /* ------------------------------------------------------------------ */
 
+/* 功能：在线程安全地更新 SSH 状态和详情后，通知状态回调。 */
 static void set_state(pf_ssh *s, pf_ssh_state state, const char *fmt, ...)
 {
     char detail[512];
@@ -152,6 +154,7 @@ static void set_state(pf_ssh *s, pf_ssh_state state, const char *fmt, ...)
         cb.on_state(state, detail, ctx);
 }
 
+/* 功能：构造并分发 SSH 事件；没有事件回调时释放传入的通道。 */
 static void emit(pf_ssh *s, pf_ssh_event_type type, unsigned rule,
                  unsigned port, ssh_channel ch, const char *detail)
 {
@@ -176,15 +179,14 @@ static void emit(pf_ssh *s, pf_ssh_event_type type, unsigned rule,
     cb.on_event(&ev, s->ctx);
 }
 
+/* 功能：检查 SSH 会话线程是否已收到停止信号。 */
 static int stop_requested(pf_ssh *s)
 {
     return WaitForSingleObject(s->stop_evt, 0) == WAIT_OBJECT_0;
 }
 
-/* Idle-with-live-channels wait: socket completions signal fwd_evt, but SSH
-   inbound data has no event, so block on the SSH socket itself. This keeps
-   CPU idle when nothing moves instead of polling, while still waking as
-   soon as libssh has a packet to process. */
+/* 功能：存在活动通道时等待停止/转发表事件或 SSH 套接字可读；套接字完成事件触发 fwd_evt，
+   但 SSH 入站数据没有对应事件，故直接等待 SSH 套接字，避免空闲轮询并及时处理 libssh 数据包。 */
 static void wait_active(pf_ssh *s, ssh_session session)
 {
     HANDLE ev[2] = { s->stop_evt, s->fwd_evt };
@@ -205,7 +207,7 @@ static void wait_active(pf_ssh *s, ssh_session session)
     select(0, &set, NULL, NULL, &tv);
 }
 
-/* Waits up to ms for stop. Returns 1 if stopping. */
+/* 功能：最多等待指定毫秒数以响应停止或转发表变化，返回 1 表示正在停止。 */
 static int wait_or_stop(pf_ssh *s, DWORD ms)
 {
     HANDLE ev[2] = { s->stop_evt, s->fwd_evt };
@@ -218,6 +220,7 @@ static int wait_or_stop(pf_ssh *s, DWORD ms)
 /* helpers                                                            */
 /* ------------------------------------------------------------------ */
 
+/* 功能：为给定文件路径递归创建其父目录；路径无需父目录时直接成功。 */
 static int create_parent_dir(const wchar_t *path)
 {
     wchar_t dir[1024];
@@ -244,6 +247,7 @@ static int create_parent_dir(const wchar_t *path)
     return 0;
 }
 
+/* 功能：根据 USERPROFILE 生成默认 OpenSSH known_hosts 路径。 */
 int pf_ssh_default_known_hosts(wchar_t *dst, size_t dst_cch)
 {
     wchar_t profile[512];
@@ -257,6 +261,7 @@ int pf_ssh_default_known_hosts(wchar_t *dst, size_t dst_cch)
     return pf_path_join(dst, dst_cch, profile, L".ssh\\known_hosts");
 }
 
+/* 功能：为 SSH 底层 TCP 套接字启用保活，并设置探测间隔。 */
 static void enable_tcp_keepalive(ssh_session session)
 {
     socket_t fd = ssh_get_fd(session);
@@ -281,7 +286,7 @@ static void enable_tcp_keepalive(ssh_session session)
 /* authentication                                                     */
 /* ------------------------------------------------------------------ */
 
-/* 0 = success, -1 = permanent (do not retry), -2 = transient */
+/* 功能：使用密码响应键盘交互认证提示；返回 0 成功、-1 永久失败（不重试）、-2 暂时性错误。 */
 static int auth_keyboard_interactive(ssh_session session, const char *password)
 {
     int rc = ssh_userauth_kbdint(session, NULL, NULL);
@@ -302,6 +307,7 @@ static int auth_keyboard_interactive(ssh_session session, const char *password)
     return -1;
 }
 
+/* 功能：先尝试 SSH 密码认证，失败后再尝试单密码提示的键盘交互认证。 */
 static int auth_password(ssh_session session, const char *password)
 {
     int rc = ssh_userauth_password(session, NULL, password);
@@ -322,6 +328,7 @@ static int auth_password(ssh_session session, const char *password)
     return -1;
 }
 
+/* 功能：读取并导入私钥执行公钥认证，清除私钥文本，并填写认证错误或成功标签。 */
 static int auth_publickey(pf_ssh *s, ssh_session session, char *err,
                           size_t err_cb, char *label, size_t label_cb)
 {
@@ -366,6 +373,7 @@ static int auth_publickey(pf_ssh *s, ssh_session session, char *err,
     return -1;
 }
 
+/* 功能：根据配置选择密码认证或公钥认证。 */
 static int authenticate(pf_ssh *s, ssh_session session, char *err,
                         size_t err_cb, char *label, size_t label_cb)
 {
@@ -380,7 +388,7 @@ static int authenticate(pf_ssh *s, ssh_session session, char *err,
 /* connection attempt                                                 */
 /* ------------------------------------------------------------------ */
 
-/* Caches the negotiated session facts for pf_ssh_get_info(). */
+/* 功能：缓存已协商会话的主机密钥指纹、认证方式、密钥交换算法和入站加密算法，供 pf_ssh_get_info 查询。 */
 static void capture_session_info(pf_ssh *s, ssh_session session,
                                  const char *auth)
 {
@@ -421,7 +429,8 @@ static void capture_session_info(pf_ssh *s, ssh_session session,
     LeaveCriticalSection(&s->lock);
 }
 
-/* 0 = ready, -1 = fatal, -2 = transient. err is filled on failure. */
+/* 功能：执行一次 SSH 连接、主机密钥校验及认证；返回 0 就绪、-1 致命错误、
+   -2 暂时性错误，失败时填写 err。 */
 static int connect_once(pf_ssh *s, ssh_session *out, char *err, size_t err_cb)
 {
     ssh_session session;
@@ -529,6 +538,7 @@ static int connect_once(pf_ssh *s, ssh_session *out, char *err, size_t err_cb)
 /* forwards                                                           */
 /* ------------------------------------------------------------------ */
 
+/* 功能：请求远端转发监听并返回实际绑定端口，处理非阻塞重试、停止和超时。 */
 static int request_forward(pf_ssh *s, ssh_session session,
                            const pf_ssh_forward *fw, unsigned *bound)
 {
@@ -555,6 +565,7 @@ static int request_forward(pf_ssh *s, ssh_session session,
     return 0;
 }
 
+/* 功能：取消指定远端转发监听，在非阻塞重试期间处理消息并响应停止和超时。 */
 static int cancel_forward(pf_ssh *s, ssh_session session,
                           const char *address, unsigned port)
 {
@@ -573,6 +584,7 @@ static int cancel_forward(pf_ssh *s, ssh_session session,
     } while (1);
 }
 
+/* 功能：取消当前会话全部已绑定的远端转发，并清空绑定端口记录。 */
 static void cancel_forwards(ssh_session session, pf_ssh *s)
 {
     unsigned i;
@@ -584,8 +596,7 @@ static void cancel_forwards(ssh_session session, pf_ssh *s)
     }
 }
 
-/* (Re)binds `fw` on a live session. Returns -1 on the first failure and
-   cancels what it already bound. */
+/* 功能：在活动会话上绑定或重新绑定 fw；遇到首个失败即取消此前已绑定项并返回 -1。 */
 static int bind_forwards(pf_ssh *s, ssh_session session,
                          const pf_ssh_forward *fw, unsigned count,
                          unsigned *bound)
@@ -612,7 +623,7 @@ static int bind_forwards(pf_ssh *s, ssh_session session,
     return 0;
 }
 
-/* Which rule does a server-initiated channel belong to? */
+/* 功能：根据服务器发起通道的目标端口查找所属转发规则，未匹配时返回 -1。 */
 static int rule_of_port(pf_ssh *s, unsigned port)
 {
     unsigned i;
@@ -629,8 +640,8 @@ static int rule_of_port(pf_ssh *s, unsigned port)
     return -1;
 }
 
-/* Server messages: forwarded channel opens and anything else. */
-/* Processes inbound SSH packets (also flushes the nonblocking out-buffer). */
+/* 功能：处理入站 SSH 数据包和服务器消息，接受匹配规则的转发通道并默认回复其他请求；
+   同时推动非阻塞输出缓冲区刷新。 */
 static int handle_messages(pf_ssh *s, ssh_session session)
 {
     int guard = 0;
@@ -661,6 +672,7 @@ static int handle_messages(pf_ssh *s, ssh_session session)
     return ssh_is_connected(session) ? 0 : -1;
 }
 
+/* 功能：在会话线程驱动消息、命令、终端和直连通道，维护保活并增量更新远端监听。 */
 static void session_loop(pf_ssh *s, ssh_session session)
 {
     DWORD last_keepalive = GetTickCount();
@@ -796,6 +808,8 @@ forward_failed:
          "updated forwards could not be bound");
 }
 
+/* 功能：作为 SSH 会话线程入口执行连接、转发服务、资源清理及指数退避重连；
+   配置独占服务时认证后交由该服务运行，不进入转发或重连循环。 */
 static unsigned __stdcall session_thread(void *arg)
 {
     pf_ssh *s = arg;
@@ -915,6 +929,7 @@ static unsigned __stdcall session_thread(void *arg)
 /* direct channels (SOCKS5)                                           */
 /* ------------------------------------------------------------------ */
 
+/* 功能：发布携带请求令牌的直连通道结果，无回调时释放已打开的通道。 */
 static void emit_direct(pf_ssh *s, void *token, ssh_channel ch)
 {
     pf_ssh_event ev;
@@ -935,6 +950,7 @@ static void emit_direct(pf_ssh *s, void *token, ssh_channel ch)
     cb.on_event(&ev, s->ctx);
 }
 
+/* 功能：完成直连请求并通知回调，回调返回后释放请求、减少计数并按需发出空闲信号。 */
 static void finish_direct(pf_ssh *s, direct_req *r, ssh_channel channel)
 {
     if (channel != NULL)
@@ -951,8 +967,8 @@ static void finish_direct(pf_ssh *s, direct_req *r, ssh_channel channel)
     LeaveCriticalSection(&s->lock);
 }
 
-/* Opens one direct-tcpip channel at a time; libssh surfaces SSH_AGAIN while
-   the server's CHANNEL_OPEN_CONFIRMATION is outstanding. */
+/* 功能：在会话线程中逐个打开 direct-tcpip 通道；等待服务器的
+   CHANNEL_OPEN_CONFIRMATION 时，libssh 返回 SSH_AGAIN。 */
 static void progress_direct(pf_ssh *s, ssh_session session)
 {
     direct_req *r = s->active_direct;
@@ -1001,6 +1017,7 @@ failed:
     finish_direct(s, r, NULL);
 }
 
+/* 功能：取消活动及排队中的直连请求，释放通道并逐一回调空通道结果。 */
 static void cancel_direct(pf_ssh *s)
 {
     direct_req *r, *next;
@@ -1030,8 +1047,8 @@ static void cancel_direct(pf_ssh *s)
 /* exec                                                               */
 /* ------------------------------------------------------------------ */
 
-/* The persistent shell is session-thread-owned; writes are bounded and drained
-   incrementally so a busy terminal cannot starve forwarding or keepalives. */
+/* 功能：驱动持久交互终端的启动、输入输出、调整尺寸、中断和断开；终端由会话线程独占，
+   写入有界且逐步排出，避免繁忙终端阻塞转发或保活。 */
 static void progress_shell(pf_ssh *s, ssh_session session)
 {
     int rc;
@@ -1182,6 +1199,7 @@ disconnected:
     LeaveCriticalSection(&s->lock);
 }
 
+/* 功能：释放命令通道、更新未完成请求计数，并在会话线程调用完成回调后清除命令和请求内存。 */
 static void finish_exec(pf_ssh *s, exec_req *r, int status)
 {
     if (r->channel != NULL)
@@ -1197,6 +1215,7 @@ static void finish_exec(pf_ssh *s, exec_req *r, int status)
     free(r);
 }
 
+/* 功能：取消所有排队及活动中的远程命令，并以失败状态完成各请求。 */
 static void cancel_exec(pf_ssh *s)
 {
     exec_req *r, *next;
@@ -1216,6 +1235,7 @@ static void cancel_exec(pf_ssh *s)
     }
 }
 
+/* 功能：在会话线程逐步执行一项排队命令，限时读取输出并取得远端退出状态。 */
 static void progress_exec(pf_ssh *s, ssh_session session)
 {
     exec_req *r = s->active_exec;
@@ -1292,6 +1312,7 @@ done:
     finish_exec(s, r, status);
 }
 
+/* 功能：请求在会话线程启动持久 shell，并登记终端输出及状态回调。 */
 int pf_ssh_shell_start(pf_ssh *s, pf_ssh_shell_output_cb cb, void *opaque,
                        pf_ssh_shell_state_cb state_cb)
 {
@@ -1312,6 +1333,7 @@ int pf_ssh_shell_start(pf_ssh *s, pf_ssh_shell_output_cb cb, void *opaque,
     return 0;
 }
 
+/* 功能：线程安全地查询持久 shell 是否已启动。 */
 int pf_ssh_shell_is_started(pf_ssh *s)
 {
     int started;
@@ -1323,6 +1345,7 @@ int pf_ssh_shell_is_started(pf_ssh *s)
     return started;
 }
 
+/* 功能：将终端输入追加到有界缓冲区，唤醒会话线程异步写入远端。 */
 int pf_ssh_shell_write(pf_ssh *s, const char *input, size_t length)
 {
     if (s == NULL || input == NULL || length == 0)
@@ -1340,6 +1363,7 @@ int pf_ssh_shell_write(pf_ssh *s, const char *input, size_t length)
     return 0;
 }
 
+/* 功能：设置远端终端尺寸并唤醒会话线程应用调整。 */
 int pf_ssh_shell_resize(pf_ssh *s, unsigned cols, unsigned rows)
 {
     if (s == NULL || cols == 0 || rows == 0 || cols > 1000 || rows > 1000)
@@ -1357,6 +1381,7 @@ int pf_ssh_shell_resize(pf_ssh *s, unsigned cols, unsigned rows)
     return 0;
 }
 
+/* 功能：请求会话线程向远端 shell 发送 Ctrl-C 中断字符。 */
 int pf_ssh_shell_interrupt(pf_ssh *s)
 {
     if (s == NULL)
@@ -1372,6 +1397,7 @@ int pf_ssh_shell_interrupt(pf_ssh *s)
     return 0;
 }
 
+/* 功能：将远程命令加入有界队列，由会话线程异步执行并通过回调返回结果。 */
 int pf_ssh_exec(pf_ssh *s, const char *command, pf_ssh_exec_cb cb,
                 void *opaque)
 {
@@ -1407,6 +1433,7 @@ int pf_ssh_exec(pf_ssh *s, const char *command, pf_ssh_exec_cb cb,
     return 0;
 }
 
+/* 功能：排队请求会话线程打开指定目标的 direct-tcpip 通道，并以 token 关联完成事件。 */
 int pf_ssh_direct_open(pf_ssh *s, const char *host, unsigned short port,
                        void *token)
 {
@@ -1448,6 +1475,7 @@ int pf_ssh_direct_open(pf_ssh *s, const char *host, unsigned short port,
 /* public API                                                         */
 /* ------------------------------------------------------------------ */
 
+/* 功能：初始化 libssh 和会话线程资源，复制配置并启动 SSH 会话线程。 */
 int pf_ssh_start(pf_ssh **out, const pf_ssh_options *opt,
                  const pf_ssh_callbacks *cb, void *ctx)
 {
@@ -1518,6 +1546,7 @@ fail:
     return -1;
 }
 
+/* 功能：更新待应用的远端转发表并唤醒会话线程异步调整监听。 */
 int pf_ssh_set_forwards(pf_ssh *s, const pf_ssh_forward *fw, unsigned count)
 {
     if (s == NULL || (count > 0 && fw == NULL) || count > PF_SSH_MAX_FORWARDS)
@@ -1538,6 +1567,7 @@ int pf_ssh_set_forwards(pf_ssh *s, const pf_ssh_forward *fw, unsigned count)
     return 0;
 }
 
+/* 功能：发出停止信号并等待会话线程退出，随后释放同步对象和敏感凭据。 */
 void pf_ssh_stop(pf_ssh *s)
 {
     if (s == NULL)
@@ -1556,6 +1586,7 @@ void pf_ssh_stop(pf_ssh *s)
     free(s);
 }
 
+/* 功能：线程安全地读取 SSH 状态，并可选复制状态详情到调用方缓冲区。 */
 pf_ssh_state pf_ssh_get_state(pf_ssh *s, char *detail, size_t detail_cb)
 {
     pf_ssh_state state;
@@ -1576,6 +1607,7 @@ pf_ssh_state pf_ssh_get_state(pf_ssh *s, char *detail, size_t detail_cb)
     return state;
 }
 
+/* 功能：线程安全地获取 SSH 会话状态及最近一次认证会话的协商信息快照。 */
 void pf_ssh_get_info(pf_ssh *s, pf_ssh_info *out)
 {
     if (out == NULL)
@@ -1598,6 +1630,7 @@ void pf_ssh_get_info(pf_ssh *s, pf_ssh_info *out)
     LeaveCriticalSection(&s->lock);
 }
 
+/* 功能：取消排队和活动中的直连请求，并等待所有完成回调结束；超时返回 -1。 */
 int pf_ssh_cancel_direct(pf_ssh *s, unsigned timeout_ms)
 {
     DWORD start;
@@ -1632,6 +1665,7 @@ int pf_ssh_cancel_direct(pf_ssh *s, unsigned timeout_ms)
     }
 }
 
+/* 功能：复制会话唤醒事件句柄，调用方负责关闭副本；副本可在会话停止后继续持有。 */
 void *pf_ssh_duplicate_wake(pf_ssh *s)
 {
     HANDLE duplicate = NULL;
@@ -1641,6 +1675,7 @@ void *pf_ssh_duplicate_wake(pf_ssh *s)
     return duplicate;
 }
 
+/* 功能：检查通道所属会话是否处于非阻塞模式，不修改会话阻塞设置。 */
 int pf_ssh_channel_prepare(ssh_channel ch)
 {
     if (ch == NULL)
@@ -1648,6 +1683,7 @@ int pf_ssh_channel_prepare(ssh_channel ch)
     return ssh_is_blocking(ssh_channel_get_session(ch)) ? -1 : 0;
 }
 
+/* 功能：向通道发送 EOF（若仍打开），关闭并释放通道。 */
 void pf_ssh_channel_free(ssh_channel ch)
 {
     if (ch == NULL)
