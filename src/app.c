@@ -109,6 +109,7 @@ static HANDLE g_thread;
 static pf_app_snapshot g_snap;
 static char *g_password_view;
 static char *g_socks_password_view;
+static char *g_host_password_views[PF_CONFIG_MAX_HOSTS];
 static HWND g_ui_window; /* main window for PF_WM_APP_TERM posts */
 
 /* 功能：将一行终端文本转换为宽字符并投递到界面窗口，由界面线程负责释放文本。 */
@@ -644,6 +645,9 @@ static void handle_connect(const app_cmd *cmd)
     }
 
     config_from_creds(&cmd->creds);
+    pf_config_record_host(&g_config, g_config.host, g_config.port,
+                          g_config.auth_mode, g_config.key_path,
+                          g_config.password);
     save_config();
 
     if (g_config.host[0] == '\0') {
@@ -830,6 +834,9 @@ static void handle_terminal_connect(const app_cmd *cmd)
         copy_string(g_terminal_detail, sizeof(g_terminal_detail), "终端登录密码或私钥为空");
         return;
     }
+    pf_config_record_host(&g_config, c->host, c->port ? c->port : 22,
+                          c->auth_mode, c->key_path, c->password);
+    save_config();
     copy_string(options.host, sizeof(options.host), c->host);
     options.port = c->port ? c->port : 22;
     copy_string(options.user, sizeof(options.user), c->user[0] ? c->user : "root");
@@ -961,6 +968,12 @@ static void handle_command(app_cmd *cmd)
         pf_ssh_options o = {0};
         const pf_app_credentials *c = &cmd->creds;
         pf_sftp_disconnect();
+        if (c->host[0] != '\0') {
+            pf_config_record_host(&g_config, c->host,
+                                  c->port ? c->port : 22, c->auth_mode,
+                                  c->key_path, c->password);
+            save_config();
+        }
         copy_string(o.host, sizeof(o.host), c->host);
         o.port = c->port ? c->port : 22;
         copy_string(o.user, sizeof(o.user), c->user[0] ? c->user : "root");
@@ -977,6 +990,9 @@ static void handle_command(app_cmd *cmd)
         break;
     case APP_CMD_SAVE:
         config_from_creds(&cmd->creds);
+        pf_config_record_host(&g_config, g_config.host, g_config.port,
+                              g_config.auth_mode, g_config.key_path,
+                              g_config.password);
         save_config();
         break;
     case APP_CMD_RULE_ADD:
@@ -1177,6 +1193,19 @@ static void publish_snapshot(void)
     copy_string(snap.host, sizeof(snap.host), g_config.host);
     snap.port = g_config.port;
     copy_string(snap.user, sizeof(snap.user), g_config.user);
+    snap.host_history_count = g_config.host_history_count;
+    for (int i = 0; i < g_config.host_history_count &&
+                    i < PF_CONFIG_MAX_HOSTS; i++) {
+        const pf_host_record *src = &g_config.host_history[i];
+        pf_app_host *dst = &snap.host_history[i];
+
+        copy_string(dst->host, sizeof(dst->host), src->host);
+        dst->port = src->port != 0 ? src->port : 22;
+        dst->auth_mode = src->auth_mode;
+        wcsncpy(dst->key_path, src->key_path,
+                sizeof(dst->key_path) / sizeof(dst->key_path[0]) - 1);
+        dst->has_password = src->password != NULL && src->password[0] != '\0';
+    }
     wcscpy(snap.key_path, g_config.key_path);
     snap.auth_mode = g_config.auth_mode;
     snap.start_minimized = g_config.start_minimized;
@@ -1192,6 +1221,30 @@ static void publish_snapshot(void)
     snap.password_lost = g_password_lost;
 
     EnterCriticalSection(&g_lock);
+    for (int i = 0; i < PF_CONFIG_MAX_HOSTS; i++) {
+        const char *src = i < g_config.host_history_count
+                              ? g_config.host_history[i].password
+                              : NULL;
+        char *cur = g_host_password_views[i];
+
+        if (src == NULL || *src == '\0') {
+            if (cur != NULL) {
+                SecureZeroMemory(cur, strlen(cur));
+                free(cur);
+                g_host_password_views[i] = NULL;
+            }
+        } else if (cur == NULL || strcmp(cur, src) != 0) {
+            char *copy = pf_utf8_dup(src);
+
+            if (copy != NULL) {
+                if (cur != NULL) {
+                    SecureZeroMemory(cur, strlen(cur));
+                    free(cur);
+                }
+                g_host_password_views[i] = copy;
+            }
+        }
+    }
     g_snap = snap;
     LeaveCriticalSection(&g_lock);
 }
@@ -1379,6 +1432,14 @@ void pf_app_shutdown(void)
         free(g_socks_password_view);
         g_socks_password_view = NULL;
     }
+    for (int i = 0; i < PF_CONFIG_MAX_HOSTS; i++) {
+        if (g_host_password_views[i] != NULL) {
+            SecureZeroMemory(g_host_password_views[i],
+                             strlen(g_host_password_views[i]));
+            free(g_host_password_views[i]);
+            g_host_password_views[i] = NULL;
+        }
+    }
     if (have_lock)
         DeleteCriticalSection(&g_lock);
 
@@ -1433,6 +1494,32 @@ int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch)
     EnterCriticalSection(&g_lock);
     if (g_socks_password_view != NULL && g_socks_password_view[0] != '\0') {
         rc = pf_utf8_to_wide(g_socks_password_view, dst, dst_cch);
+        if (rc != 0) {
+            dst[0] = L'\0';
+            rc = -1;
+        } else {
+            rc = 0;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    return rc;
+}
+
+/* 功能：加锁读取指定地址历史记录的保存密码并转换为 UTF-16；有密码返回 0，空或索引无效返回 1。 */
+int pf_app_get_host_password(int index, wchar_t *dst, size_t dst_cch)
+{
+    int rc = 1;
+
+    if (dst == NULL || dst_cch == 0)
+        return -1;
+    dst[0] = L'\0';
+    if (index < 0 || index >= PF_CONFIG_MAX_HOSTS)
+        return 1;
+
+    EnterCriticalSection(&g_lock);
+    if (g_host_password_views[index] != NULL &&
+        g_host_password_views[index][0] != '\0') {
+        rc = pf_utf8_to_wide(g_host_password_views[index], dst, dst_cch);
         if (rc != 0) {
             dst[0] = L'\0';
             rc = -1;

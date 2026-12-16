@@ -149,6 +149,15 @@ int main(void)
     check(strcmp(cfg.host, "192.0.2.10") == 0 && cfg.port == 2222,
           "legacy host/port");
     check(wcscmp(cfg.key_path, L"C:\\keys\\id_ed25519") == 0, "legacy key path");
+    check(cfg.host_history_count == 1 &&
+              strcmp(cfg.host_history[0].host, "192.0.2.10") == 0 &&
+              cfg.host_history[0].port == 2222 &&
+              cfg.host_history[0].auth_mode == PF_AUTH_PASSWORD &&
+              wcscmp(cfg.host_history[0].key_path, L"C:\\keys\\id_ed25519") ==
+                  0 &&
+              cfg.host_history[0].password != NULL &&
+              strcmp(cfg.host_history[0].password, "s3cret") == 0,
+          "legacy config seeds host history with current credentials");
     check(cfg.rule_count == 2, "legacy rule count");
     check(cfg.rules[0].kind == PF_RULE_SOCKS && cfg.rules[0].local_port == 1080,
           "empty RemotePort0 becomes SOCKS on 1080");
@@ -206,6 +215,106 @@ int main(void)
     check(cfg.terminal_highlight == 0 && cfg.terminal_scheme == 1,
           "terminal highlight and scheme roundtrip");
     pf_config_free(&cfg);
+
+    /* recent server addresses: each address keeps its own endpoint credentials */
+    remove_file();
+    pf_config_init(&cfg);
+    pf_config_record_host(&cfg, "alpha.example", 2222, PF_AUTH_PASSWORD, L"",
+                          "alpha-secret");
+    pf_config_record_host(&cfg, "beta.example", 2200, PF_AUTH_KEY,
+                          L"C:\\keys\\beta", NULL);
+    pf_config_record_host(&cfg, "ALPHA.example", 2202, PF_AUTH_PASSWORD,
+                          L"C:\\keys\\alpha", "new-alpha-secret");
+    check(cfg.host_history_count == 2 &&
+              strcmp(cfg.host_history[0].host, "ALPHA.example") == 0 &&
+              strcmp(cfg.host_history[1].host, "beta.example") == 0,
+          "host history dedupes and moves the reused address to front");
+    check(cfg.host_history[0].port == 2202 &&
+              cfg.host_history[0].auth_mode == PF_AUTH_PASSWORD &&
+              wcscmp(cfg.host_history[0].key_path, L"C:\\keys\\alpha") == 0 &&
+              cfg.host_history[0].password != NULL &&
+              strcmp(cfg.host_history[0].password, "new-alpha-secret") == 0,
+          "re-recorded address updates its matching credentials");
+    check(cfg.host_history[1].port == 2200 &&
+              cfg.host_history[1].auth_mode == PF_AUTH_KEY &&
+              wcscmp(cfg.host_history[1].key_path, L"C:\\keys\\beta") == 0 &&
+              cfg.host_history[1].password == NULL,
+          "other address keeps its own key credentials");
+    for (i = 0; i < PF_CONFIG_MAX_HOSTS + 2; i++) {
+        char host[32];
+        char password[32];
+
+        snprintf(host, sizeof(host), "h%d.example", i);
+        snprintf(password, sizeof(password), "pw-%d", i);
+        pf_config_record_host(&cfg, host, (unsigned short)(2200 + i),
+                              (i % 2) ? PF_AUTH_PASSWORD : PF_AUTH_KEY,
+                              L"C:\\keys\\h",
+                              (i % 2) ? password : NULL);
+    }
+    check(cfg.host_history_count == PF_CONFIG_MAX_HOSTS &&
+              strcmp(cfg.host_history[0].host, "h9.example") == 0 &&
+              cfg.host_history[0].port == 2209 &&
+              cfg.host_history[0].auth_mode == PF_AUTH_PASSWORD &&
+              cfg.host_history[0].password != NULL &&
+              strcmp(cfg.host_history[0].password, "pw-9") == 0 &&
+              strcmp(cfg.host_history[1].host, "h8.example") == 0 &&
+              cfg.host_history[1].auth_mode == PF_AUTH_KEY &&
+              cfg.host_history[1].password == NULL,
+          "host history keeps newest entries with matching credentials");
+    check(pf_config_save(&cfg, g_ini) == 0, "save host history");
+    pf_config_free(&cfg);
+    text = read_whole(g_ini);
+    check(text != NULL && strstr(text, "pw-9") == NULL,
+          "host history passwords are encrypted on disk");
+    free(text);
+    pf_config_init(&cfg);
+    check(pf_config_load(&cfg, g_ini) == 0 &&
+              cfg.host_history_count == PF_CONFIG_MAX_HOSTS &&
+              strcmp(cfg.host_history[0].host, "h9.example") == 0 &&
+              cfg.host_history[0].port == 2209 &&
+              cfg.host_history[0].auth_mode == PF_AUTH_PASSWORD &&
+              cfg.host_history[0].password != NULL &&
+              strcmp(cfg.host_history[0].password, "pw-9") == 0 &&
+              strcmp(cfg.host_history[1].host, "h8.example") == 0 &&
+              cfg.host_history[1].port == 2208 &&
+              cfg.host_history[1].auth_mode == PF_AUTH_KEY &&
+              wcscmp(cfg.host_history[1].key_path, L"C:\\keys\\h") == 0 &&
+              cfg.host_history[1].password == NULL,
+          "host history credentials roundtrip per address");
+    pf_config_free(&cfg);
+
+    /* a host-only history file inherits current credentials for the current host */
+    {
+        FILE *f = _wfopen(g_ini, L"wb");
+
+        if (f != NULL) {
+            fputs("[frmMain]\r\nConfigVersion=2\r\n"
+                  "SSHIp=192.0.2.20\r\nSSHPort=2022\r\n"
+                  "SSHPriKey=C:\\keys\\cur\r\nAuthMode=key\r\n"
+                  "HostHistory0=192.0.2.20\r\n"
+                  "HostHistory1=other.example\r\n",
+                  f);
+            fclose(f);
+        }
+        pf_config_init(&cfg);
+        check(pf_config_load(&cfg, g_ini) == 0 &&
+                  cfg.host_history_count == 2,
+              "host-only history file loads");
+        check(strcmp(cfg.host_history[0].host, "192.0.2.20") == 0 &&
+                  cfg.host_history[0].port == 2022 &&
+                  cfg.host_history[0].auth_mode == PF_AUTH_KEY &&
+                  wcscmp(cfg.host_history[0].key_path, L"C:\\keys\\cur") ==
+                      0 &&
+                  cfg.host_history[0].password == NULL,
+              "matching legacy history entry inherits current credentials");
+        check(strcmp(cfg.host_history[1].host, "other.example") == 0 &&
+                  cfg.host_history[1].port == 22 &&
+                  cfg.host_history[1].auth_mode == PF_AUTH_KEY &&
+                  cfg.host_history[1].key_path[0] == L'\0' &&
+                  cfg.host_history[1].password == NULL,
+              "other legacy history entry keeps defaults");
+        pf_config_free(&cfg);
+    }
 
     /* rule editing */
     pf_config_init(&cfg);

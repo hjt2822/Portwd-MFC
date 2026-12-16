@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 static int failures;
 static char output[16384];
@@ -102,9 +103,35 @@ int main(void)
 
     check(pf_app_terminal_connect(&term_creds) == 0, "terminal connects while forwarding is offline");
     check(wait_state(PF_APP_OFFLINE, PF_APP_ONLINE, 1), "terminal shell ready independently");
+    {
+        wchar_t history_pw[64];
+
+        pf_app_get_snapshot(&before);
+        check(before.host_history_count == 1 &&
+                  strcmp(before.host_history[0].host, "127.0.0.1") == 0 &&
+                  before.host_history[0].port == term_port &&
+                  before.host_history[0].auth_mode == PF_AUTH_PASSWORD &&
+                  before.host_history[0].has_password,
+              "terminal connect records address and credentials for dropdown");
+        check(pf_app_get_host_password(0, history_pw, 64) == 0 &&
+                  wcscmp(history_pw, L"mock-only") == 0,
+              "recorded address restores its matching password");
+    }
     check(pf_app_shell_write("terminal-alone\r", 15) == 0 && wait_output("terminal-alone"), "terminal input works without main connection");
     check(pf_app_connect(&main_creds) == 0, "main forwarding connection queued");
     check(wait_state(PF_APP_ONLINE, PF_APP_ONLINE, 1), "both independent sessions ready");
+    {
+        wchar_t history_pw[64];
+
+        pf_app_get_snapshot(&before);
+        check(before.host_history_count == 1 &&
+                  before.host_history[0].port == main_port &&
+                  before.host_history[0].auth_mode == PF_AUTH_PASSWORD,
+              "reusing an address updates its saved endpoint");
+        check(pf_app_get_host_password(0, history_pw, 64) == 0 &&
+                  wcscmp(history_pw, L"mock-only") == 0,
+              "reused address keeps its matching password");
+    }
     check(pf_mock_sshd_shell_pty(main_server, &cols, &rows) != 0, "main connection does not open a terminal");
     pf_app_get_snapshot(&before);
     pf_app_disconnect();
@@ -123,6 +150,17 @@ int main(void)
     check(pf_app_terminal_disconnect() == 0 && wait_state(PF_APP_ONLINE, PF_APP_OFFLINE, 0), "failed terminal can disconnect independently");
     term_creds.password = "mock-only";
     check(pf_app_terminal_connect(&term_creds) == 0 && wait_state(PF_APP_ONLINE, PF_APP_ONLINE, 1), "terminal reconnect uses newly supplied credentials");
+    {
+        wchar_t history_pw[64];
+
+        pf_app_get_snapshot(&before);
+        check(before.host_history_count == 1 &&
+                  before.host_history[0].port == term_port,
+              "failed attempt is replaced by the successful credential");
+        check(pf_app_get_host_password(0, history_pw, 64) == 0 &&
+                  wcscmp(history_pw, L"mock-only") == 0,
+              "address restores the latest valid password");
+    }
     {
         char too_long[PF_APP_SHELL_INPUT_MAX + 1];
         memset(too_long, 'a', sizeof(too_long));

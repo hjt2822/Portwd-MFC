@@ -123,6 +123,7 @@ add_executable(portfwd WIN32
     src/app.c
     src/ui/ui_theme.c
     src/ui/ui_controls.c
+    src/ui/ui_sync.c
     src/ui/ui_tray.c
     src/ui/ui_main.c
     src/ui/ui_sftp.c
@@ -161,6 +162,7 @@ if(MSVC)
         src/app.c
         src/ui/ui_theme.c
         src/ui/ui_controls.c
+        src/ui/ui_sync.c
         src/ui/ui_tray.c
         src/ui/ui_main.c
         src/ui/ui_sftp.c
@@ -211,6 +213,13 @@ target_link_libraries(test_util PRIVATE pf_core)
 
 add_executable(test_config tests/test_config.c)
 target_link_libraries(test_config PRIVATE pf_core)
+
+add_executable(test_ui_sync tests/test_ui_sync.c src/ui/ui_sync.c)
+target_include_directories(test_ui_sync PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ui")
+target_compile_definitions(test_ui_sync PRIVATE UNICODE _UNICODE)
+target_compile_options(test_ui_sync PRIVATE "$<$<COMPILE_LANGUAGE:C>:/utf-8>")
+add_test(NAME ui_sync COMMAND test_ui_sync)
 
 add_executable(test_log tests/test_log.c)
 target_link_libraries(test_log PRIVATE pf_core)

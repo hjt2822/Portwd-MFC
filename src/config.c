@@ -382,6 +382,21 @@ static void load_socks_password(pf_config *cfg, const char *b64)
         set_socks_password(cfg, utf8);
 }
 
+/* 功能：用 DPAPI 解出某条地址历史的密码并存入记录；失败时保持无密码。 */
+static void load_host_history_password(pf_host_record *rec, const char *b64)
+{
+    unsigned char *plain = NULL;
+    size_t len = 0;
+
+    if (rec == NULL || b64 == NULL || *b64 == '\0')
+        return;
+    if (pf_dpapi_unprotect(b64, &plain, &len) != 0)
+        return;
+    rec->password = dup_range((const char *)plain, len);
+    pf_secure_zero(plain, len);
+    free(plain);
+}
+
 /* ------------------------------------------------------------------ */
 /* public API                                                         */
 /* ------------------------------------------------------------------ */
@@ -414,6 +429,74 @@ int pf_config_default_path(wchar_t *dst, size_t dst_cch)
     if (pf_exe_dir(dir, MAX_PATH) != 0)
         return -1;
     return pf_path_join(dst, dst_cch, dir, L"cfg.ini");
+}
+
+/* 功能：清零并释放单条地址历史中的密码。 */
+static void host_record_free(pf_host_record *rec)
+{
+    if (rec != NULL && rec->password != NULL) {
+        pf_secure_zero(rec->password, strlen(rec->password));
+        free(rec->password);
+        rec->password = NULL;
+    }
+}
+
+/* 功能：把地址及其端口/认证方式/密钥或密码记入最近使用列表（忽略大小写去重、置顶、超限丢弃最旧项）。 */
+void pf_config_record_host(pf_config *cfg, const char *host,
+                           unsigned short port, pf_auth_mode auth_mode,
+                           const wchar_t *key_path, const char *password)
+{
+    int i, found = -1;
+    pf_host_record rec;
+
+    if (cfg == NULL || host == NULL || *host == '\0')
+        return;
+    memset(&rec, 0, sizeof(rec));
+    set_string(rec.host, sizeof(rec.host), host);
+    rec.port = port != 0 ? port : 22;
+    rec.auth_mode =
+        auth_mode == PF_AUTH_PASSWORD ? PF_AUTH_PASSWORD : PF_AUTH_KEY;
+    if (key_path != NULL) {
+        wcsncpy(rec.key_path, key_path,
+                sizeof(rec.key_path) / sizeof(rec.key_path[0]) - 1);
+        rec.key_path[sizeof(rec.key_path) / sizeof(rec.key_path[0]) - 1] =
+            L'\0';
+    }
+    if (password != NULL && *password != '\0') {
+        rec.password = pf_utf8_dup(password);
+        if (rec.password == NULL)
+            return;
+    }
+
+    for (i = 0; i < cfg->host_history_count; i++) {
+        if (ci_eq(cfg->host_history[i].host,
+                  strlen(cfg->host_history[i].host), host)) {
+            found = i;
+            break;
+        }
+    }
+    if (found == 0) {
+        host_record_free(&cfg->host_history[0]);
+        cfg->host_history[0] = rec;
+        return;
+    }
+    if (found > 0) {
+        host_record_free(&cfg->host_history[found]);
+        for (i = found; i > 0; i--)
+            cfg->host_history[i] = cfg->host_history[i - 1];
+        cfg->host_history[0] = rec;
+        return;
+    }
+    if (cfg->host_history_count < PF_CONFIG_MAX_HOSTS) {
+        for (i = cfg->host_history_count; i > 0; i--)
+            cfg->host_history[i] = cfg->host_history[i - 1];
+        cfg->host_history_count++;
+    } else {
+        host_record_free(&cfg->host_history[PF_CONFIG_MAX_HOSTS - 1]);
+        for (i = PF_CONFIG_MAX_HOSTS - 1; i > 0; i--)
+            cfg->host_history[i] = cfg->host_history[i - 1];
+    }
+    cfg->host_history[0] = rec;
 }
 
 /* 功能：校验参数并追加一条规则（本地转发可指定目标主机），成功返回 0。 */
@@ -708,6 +791,71 @@ int pf_config_load(pf_config *cfg, const wchar_t *ini_path)
     if (!auth_explicit && cfg->password != NULL)
         cfg->auth_mode = PF_AUTH_PASSWORD;
 
+    for (i = 0; i < PF_CONFIG_MAX_HOSTS; i++) {
+        char key[40];
+        char *hv;
+        char *hv_port;
+        char *hv_auth;
+        char *hv_key;
+        char *hv_pass;
+        pf_host_record *rec;
+        int match_current;
+
+        snprintf(key, sizeof(key), "HostHistory%d", i);
+        hv = ini_get(text, PF_CONFIG_SECTION, key);
+        if (hv == NULL)
+            break;
+        if (*hv == '\0') {
+            free(hv);
+            continue;
+        }
+        rec = &cfg->host_history[cfg->host_history_count];
+        memset(rec, 0, sizeof(*rec));
+        match_current = ci_eq(cfg->host, strlen(cfg->host), hv);
+        set_string(rec->host, sizeof(rec->host), hv);
+        free(hv);
+
+        snprintf(key, sizeof(key), "HostHistoryPort%d", i);
+        hv_port = ini_get(text, PF_CONFIG_SECTION, key);
+        rec->port = hv_port != NULL ? parse_port(hv_port) : 0;
+        if (rec->port == 0)
+            rec->port = match_current && cfg->port != 0 ? cfg->port : 22;
+        free(hv_port);
+
+        snprintf(key, sizeof(key), "HostHistoryAuth%d", i);
+        hv_auth = ini_get(text, PF_CONFIG_SECTION, key);
+        if (hv_auth != NULL && *hv_auth != '\0')
+            rec->auth_mode = ascii_lower((unsigned char)hv_auth[0]) == 'p'
+                                 ? PF_AUTH_PASSWORD
+                                 : PF_AUTH_KEY;
+        else
+            rec->auth_mode = match_current ? cfg->auth_mode : PF_AUTH_KEY;
+        free(hv_auth);
+
+        snprintf(key, sizeof(key), "HostHistoryKey%d", i);
+        hv_key = ini_get(text, PF_CONFIG_SECTION, key);
+        if (hv_key != NULL) {
+            if (pf_utf8_to_wide(hv_key, rec->key_path, 1024) != 0)
+                rec->key_path[0] = L'\0';
+        } else if (match_current) {
+            wcscpy(rec->key_path, cfg->key_path);
+        }
+        free(hv_key);
+
+        snprintf(key, sizeof(key), "HostHistoryPassEnc%d", i);
+        hv_pass = ini_get(text, PF_CONFIG_SECTION, key);
+        if (hv_pass != NULL) {
+            load_host_history_password(rec, hv_pass);
+        } else if (match_current && cfg->password != NULL) {
+            rec->password = pf_utf8_dup(cfg->password);
+        }
+        free(hv_pass);
+        cfg->host_history_count++;
+    }
+    if (cfg->host_history_count == 0 && cfg->host[0] != '\0')
+        pf_config_record_host(cfg, cfg->host, cfg->port, cfg->auth_mode,
+                              cfg->key_path, cfg->password);
+
     for (i = 0; i < PF_CONFIG_MAX_RULES; i++) {
         char key[32];
         char *rv, *lv, *mv, *tv;
@@ -770,6 +918,7 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
     FILE *f = NULL;
     char *b64 = NULL;
     char *socks_b64 = NULL;
+    char *host_b64[PF_CONFIG_MAX_HOSTS] = {0};
     char *key_utf8 = NULL;
     int i, rc = -1;
 
@@ -796,6 +945,13 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
             return -1;
         }
     }
+    for (i = 0; i < cfg->host_history_count && i < PF_CONFIG_MAX_HOSTS; i++) {
+        const char *pw = cfg->host_history[i].password;
+
+        if (pw != NULL && *pw != '\0' &&
+            pf_dpapi_protect(pw, strlen(pw), &host_b64[i]) != 0)
+            goto out;
+    }
 
     key_utf8 = pf_wide_to_utf8_dup(cfg->key_path);
     if (key_utf8 == NULL)
@@ -816,6 +972,29 @@ int pf_config_save(const pf_config *cfg, const wchar_t *ini_path)
         write_line(f, "SSHPort=%u\r\n", (unsigned)cfg->port) != 0 ||
         write_line(f, "SSHUser=%s\r\n", cfg->user) != 0)
         goto out;
+
+    for (i = 0; i < cfg->host_history_count && i < PF_CONFIG_MAX_HOSTS; i++) {
+        const pf_host_record *h = &cfg->host_history[i];
+        char *history_key = pf_wide_to_utf8_dup(h->key_path);
+
+        if (history_key == NULL)
+            history_key = pf_utf8_dup("");
+        if (history_key == NULL ||
+            write_line(f, "HostHistory%d=%s\r\n", i, h->host) != 0 ||
+            write_line(f, "HostHistoryPort%d=%u\r\n", i,
+                       (unsigned)(h->port != 0 ? h->port : 22)) != 0 ||
+            write_line(f, "HostHistoryAuth%d=%s\r\n", i,
+                       h->auth_mode == PF_AUTH_PASSWORD ? "password"
+                                                        : "key") != 0 ||
+            write_line(f, "HostHistoryKey%d=%s\r\n", i, history_key) != 0) {
+            free(history_key);
+            goto out;
+        }
+        free(history_key);
+        if (host_b64[i] != NULL &&
+            write_line(f, "HostHistoryPassEnc%d=%s\r\n", i, host_b64[i]) != 0)
+            goto out;
+    }
 
     if (b64 != NULL && write_line(f, "SSHPassEnc=%s\r\n", b64) != 0)
         goto out;
@@ -915,6 +1094,12 @@ out:
         pf_secure_zero(socks_b64, strlen(socks_b64));
         free(socks_b64);
     }
+    for (i = 0; i < PF_CONFIG_MAX_HOSTS; i++) {
+        if (host_b64[i] != NULL) {
+            pf_secure_zero(host_b64[i], strlen(host_b64[i]));
+            free(host_b64[i]);
+        }
+    }
     free(key_utf8);
     return rc;
 }
@@ -922,6 +1107,8 @@ out:
 /* 功能：清零并释放配置中的密码字段，最后清零整个配置结构。 */
 void pf_config_free(pf_config *cfg)
 {
+    int i;
+
     if (cfg == NULL)
         return;
     if (cfg->password != NULL) {
@@ -935,5 +1122,7 @@ void pf_config_free(pf_config *cfg)
         free(cfg->socks_server_password);
         cfg->socks_server_password = NULL;
     }
+    for (i = 0; i < PF_CONFIG_MAX_HOSTS; i++)
+        host_record_free(&cfg->host_history[i]);
     pf_secure_zero(cfg, sizeof(*cfg));
 }

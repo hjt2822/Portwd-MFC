@@ -66,6 +66,15 @@ typedef struct {
     unsigned long long to_local;
 } pf_app_rule;
 
+/* One remembered server endpoint exposed to the GUI without its password. */
+typedef struct {
+    char host[256];
+    unsigned short port;
+    pf_auth_mode auth_mode;
+    wchar_t key_path[1024];
+    int has_password;
+} pf_app_host;
+
 /* Read-only copy for the GUI; no password and no manager pointer. */
 typedef struct {
     pf_app_state terminal_state;
@@ -124,6 +133,8 @@ typedef struct {
     int terminal_scheme;
     int legacy_migrated; /* the legacy cfg.ini was converted this session */
     int password_lost;   /* SSHPassEnc exists but DPAPI refused it */
+    pf_app_host host_history[PF_CONFIG_MAX_HOSTS]; /* newest first */
+    int host_history_count;
 } pf_app_snapshot;
 
 /* Editable connection settings; password is UTF-8 and optional. */
@@ -160,6 +171,11 @@ int pf_app_get_password(wchar_t *dst, size_t dst_cch);
 
 /* Same as above for the standalone SOCKS5 server credential. */
 int pf_app_get_socks_password(wchar_t *dst, size_t dst_cch);
+
+/* Copies the stored password of host history entry index (UTF-8 -> UTF-16).
+   Returns 0 when a password exists, 1 when empty or index is invalid,
+   -1 on conversion failure. */
+int pf_app_get_host_password(int index, wchar_t *dst, size_t dst_cch);
 
 /* Persists the standalone SOCKS5 server settings and starts/stops the
    listener accordingly. Returns 0 when queued, -1 on invalid input or a full

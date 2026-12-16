@@ -1,6 +1,7 @@
 #include "ui_main.h"
 
 #include "ui_controls.h"
+#include "ui_sync.h"
 #include "ui_theme.h"
 #include "ui_tray.h"
 
@@ -27,6 +28,7 @@
 #define PF_UI_TOAST_CLASS L"PortFwdToastWindow"
 #define PF_UI_MENU_CLASS L"PortFwdMenuWindow"
 #define PF_UI_CLOSE_CLASS L"PortFwdCloseWindow"
+#define PF_UI_HOST_CLASS L"PortFwdHostPopup"
 
 typedef enum {
     HIT_NONE = 0,
@@ -79,7 +81,8 @@ typedef enum {
     HIT_TERM_FONT,
     HIT_TERM_HIGHLIGHT,
     HIT_TERM_SCHEME,
-    HIT_TERM_INIT_COLORS
+    HIT_TERM_INIT_COLORS,
+    HIT_HOST_DROPDOWN
 } pf_hit_id;
 
 typedef struct {
@@ -321,11 +324,28 @@ static int g_menu_row;
 static int g_menu_hover;
 static int g_menu_pressed;
 
+/* Server address history dropdown. */
+typedef struct {
+    wchar_t host[256];
+    unsigned short port;
+    int auth_mode;
+    wchar_t key_path[1024];
+    int has_password;
+} pf_host_history_entry;
+
+static HWND g_host_popup;
+static int g_host_popup_class;
+static int g_host_popup_hover = -1;
+static int g_host_popup_pressed = -1;
+static pf_host_history_entry g_host_history[PF_CONFIG_MAX_HOSTS];
+static int g_host_history_count;
+
 static LRESULT CALLBACK toast_window_proc(HWND window, UINT message,
                                           WPARAM wparam, LPARAM lparam);
 static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
                                          WPARAM wparam, LPARAM lparam);
 static int ensure_popup_class(const wchar_t *name, WNDPROC proc, int *flag);
+static void host_popup_hide(void);
 static LRESULT CALLBACK pane_proc(HWND window, UINT message, WPARAM wparam,
                                   LPARAM lparam);
 static int ui_log_copy(void);
@@ -1418,6 +1438,43 @@ static void socks_page_load(void)
                               sizeof(g_socks_password) / sizeof(g_socks_password[0]));
 }
 
+/* 功能：把应用快照中的地址历史及其凭据同步为界面宽字符列表；变化时关闭已打开的下拉框。 */
+static void host_history_update(const pf_app_snapshot *snap)
+{
+    int count = snap->host_history_count;
+    int changed = 0;
+
+    if (count < 0)
+        count = 0;
+    if (count > PF_CONFIG_MAX_HOSTS)
+        count = PF_CONFIG_MAX_HOSTS;
+    if (count != g_host_history_count)
+        changed = 1;
+    for (int i = 0; i < count; i++) {
+        const pf_app_host *src = &snap->host_history[i];
+        pf_host_history_entry *dst = &g_host_history[i];
+        wchar_t host[256];
+
+        if (pf_utf8_to_wide(src->host, host, 256) != 0)
+            host[0] = L'\0';
+        if (wcscmp(host, dst->host) != 0 || src->port != dst->port ||
+            (int)src->auth_mode != dst->auth_mode ||
+            wcscmp(src->key_path, dst->key_path) != 0 ||
+            (src->has_password != 0) != (dst->has_password != 0))
+            changed = 1;
+        wcscpy(dst->host, host);
+        dst->port = src->port;
+        dst->auth_mode = (int)src->auth_mode;
+        wcscpy(dst->key_path, src->key_path);
+        dst->has_password = src->has_password != 0;
+    }
+    if (!changed)
+        return;
+    g_host_history_count = count;
+    if (g_host_popup != NULL && IsWindowVisible(g_host_popup))
+        host_popup_hide();
+}
+
 /* 功能：首次加载界面状态：连接信息、SOCKS 字段、主题以及终端字体与配色。 */
 static void ui_ensure_loaded(void)
 {
@@ -1425,6 +1482,7 @@ static void ui_ensure_loaded(void)
         return;
 
     pf_app_get_snapshot(&g_snap);
+    host_history_update(&g_snap);
     if (pf_utf8_to_wide(g_snap.host, g_host,
                         sizeof(g_host) / sizeof(g_host[0])) != 0)
         g_host[0] = L'\0';
@@ -1728,12 +1786,56 @@ static int field_width(HDC dc, const wchar_t *shown, int count)
     return size.cx;
 }
 
-/* 功能：由输入框外框矩形计算文本绘制区域（左右内边距）。 */
-static RECT field_text_rect(RECT input)
+/* 功能：返回服务器地址输入框右侧下拉箭头按钮的矩形。 */
+static RECT host_dropdown_rect(RECT input)
+{
+    input.left = input.right - pf_ui_px(26);
+    return input;
+}
+
+/* 功能：由输入框外框矩形计算文本绘制区域（左右内边距）；地址框右侧为下拉箭头留空。 */
+static RECT field_text_rect(RECT input, int field)
 {
     input.left += pf_ui_px(10);
-    input.right -= pf_ui_px(8);
+    input.right -= (field == FIELD_HOST) ? pf_ui_px(26) : pf_ui_px(8);
     return input;
+}
+
+/* 功能：绘制服务器地址输入框右侧的下拉箭头。 */
+static void draw_host_dropdown(HDC dc, RECT input, int hot)
+{
+    RECT rc = host_dropdown_rect(input);
+    int cx = (rc.left + rc.right) / 2;
+    int cy = (rc.top + rc.bottom) / 2;
+    int w = pf_ui_px(4);
+    int h = pf_ui_px(2);
+    POINT pts[3];
+    int saved = SaveDC(dc);
+    HBRUSH brush;
+
+    if (hot) {
+        RECT hl = rc;
+        InflateRect(&hl, -pf_ui_px(2), -pf_ui_px(4));
+        pf_ui_round(dc, hl, pf_theme_cur.radius_button,
+                    pf_theme_cur.panel_2, PF_COLOR_NONE);
+    }
+    pts[0].x = cx - w;
+    pts[0].y = cy - h;
+    pts[1].x = cx + w;
+    pts[1].y = cy - h;
+    pts[2].x = cx;
+    pts[2].y = cy + h;
+    brush = CreateSolidBrush(hot ? pf_theme_cur.text : pf_theme_cur.muted);
+    if (brush != NULL) {
+        HGDIOBJ old_brush = SelectObject(dc, brush);
+        HGDIOBJ old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        Polygon(dc, pts, 3);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        DeleteObject(brush);
+    }
+    if (saved != 0)
+        RestoreDC(dc, saved);
 }
 
 /* 功能：调整字段水平滚动偏移，使光标保持在可见范围内。 */
@@ -1753,7 +1855,7 @@ static void field_keep_visible(HDC dc, int field, const wchar_t *shown, RECT rc)
 static void draw_field(HDC dc, RECT input, int field, const wchar_t *placeholder)
 {
     wchar_t shown[1024];
-    RECT rc = field_text_rect(input);
+    RECT rc = field_text_rect(input, field);
     int saved;
     int x, y;
     TEXTMETRICW metrics;
@@ -1808,7 +1910,7 @@ static void field_click(int field, int mouse_x, int extend)
 {
     wchar_t shown[1024];
     const wchar_t *text = field_text(field);
-    RECT rc = field_text_rect(g_field_rect[field]);
+    RECT rc = field_text_rect(g_field_rect[field], field);
     HDC dc = GetDC(g_window);
     HGDIOBJ old = SelectObject(dc, pf_theme_cur.connection_input);
     int target = mouse_x - rc.left + g_field_scroll[field];
@@ -3940,6 +4042,270 @@ static LRESULT CALLBACK menu_window_proc(HWND window, UINT message,
 }
 
 /* ---------------------------------------------------------------- */
+/* Server address history dropdown                                  */
+/* ---------------------------------------------------------------- */
+
+/* 功能：返回服务器地址下拉列表每一项的高度（物理像素）。 */
+static int host_popup_item_height(void)
+{
+    return pf_ui_px(32);
+}
+
+/* 功能：计算服务器地址下拉列表第 item 项的客户区矩形。 */
+static RECT host_popup_item_rect(int item)
+{
+    RECT client;
+    RECT rc;
+
+    GetClientRect(g_host_popup, &client);
+    rc.left = pf_ui_px(6);
+    rc.right = client.right - pf_ui_px(6);
+    rc.top = pf_ui_px(6) + item * host_popup_item_height();
+    rc.bottom = rc.top + host_popup_item_height();
+    return rc;
+}
+
+/* 功能：返回服务器地址下拉列表中坐标命中的项索引；未命中返回 -1。 */
+static int host_popup_item_at(int x, int y)
+{
+    POINT pt = {x, y};
+
+    for (int i = 0; i < g_host_history_count; i++) {
+        RECT rc = host_popup_item_rect(i);
+
+        if (PtInRect(&rc, pt))
+            return i;
+    }
+    return -1;
+}
+
+/* 功能：隐藏服务器地址下拉列表（若已创建）。 */
+static void host_popup_hide(void)
+{
+    if (g_host_popup != NULL)
+        ShowWindow(g_host_popup, SW_HIDE);
+}
+
+/* 功能：选择历史条目：恢复该地址对应的端口、认证方式、私钥或密码并关闭下拉列表。 */
+static void host_popup_activate(int item)
+{
+    unsigned sync = pf_ui_host_select_sync();
+
+    if (item >= 0 && item < g_host_history_count) {
+        const pf_host_history_entry *entry = &g_host_history[item];
+        wchar_t password[512];
+
+        wcscpy(g_host, entry->host);
+        _snwprintf(g_port, 8, L"%u",
+                   (unsigned)(entry->port != 0 ? entry->port : 22));
+        g_port[7] = L'\0';
+        wcscpy(g_key, entry->key_path);
+        g_auth = entry->auth_mode == PF_AUTH_PASSWORD
+                     ? PF_AUTH_PASSWORD
+                     : PF_AUTH_KEY;
+        password[0] = L'\0';
+        pf_app_get_host_password(item, password,
+                                 sizeof(password) / sizeof(password[0]));
+        wcscpy(g_password, password);
+        SecureZeroMemory(password, sizeof(password));
+        g_focus = FIELD_HOST;
+        for (int field = FIELD_HOST; field < FIELD_COUNT; field++) {
+            g_anchor[field] = g_caret[field] = (int)wcslen(field_text(field));
+            g_field_scroll[field] = 0;
+        }
+        field_reset_blink();
+    }
+    host_popup_hide();
+    if (sync & PF_UI_SYNC_RAIL)
+        InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
+    if (sync & PF_UI_SYNC_HERO)
+        InvalidateRect(g_window, &g_layout.hero, FALSE);
+}
+
+/* 功能：用方向键在服务器地址历史项之间移动悬停高亮。 */
+static void host_popup_step(int dir)
+{
+    int count = g_host_history_count;
+
+    if (count <= 0)
+        return;
+    if (g_host_popup_hover < 0)
+        g_host_popup_hover = dir > 0 ? 0 : count - 1;
+    else
+        g_host_popup_hover = (g_host_popup_hover + dir + count) % count;
+    InvalidateRect(g_host_popup, NULL, FALSE);
+}
+
+/* 功能：服务器地址下拉列表的窗口过程：绘制历史地址并处理悬停、按下与选择。 */
+static LRESULT CALLBACK host_popup_proc(HWND window, UINT message,
+                                        WPARAM wparam, LPARAM lparam)
+{
+    switch (message) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        RECT client;
+        pf_ui_buffer buffer;
+
+        BeginPaint(window, &ps);
+        GetClientRect(window, &client);
+        if (pf_ui_buffer_begin(ps.hdc, &client, pf_theme_cur.bg_soft, &buffer)) {
+            RECT rc = client;
+
+            InflateRect(&rc, -1, -1);
+            pf_ui_round(buffer.dc, rc, pf_ui_px(8), pf_theme_cur.panel_2,
+                        pf_theme_cur.line_hover);
+            if (g_host_history_count == 0) {
+                RECT row = host_popup_item_rect(0);
+                row.left += pf_ui_px(12);
+                pf_ui_text(buffer.dc, pf_theme_cur.body_sm,
+                           pf_theme_cur.faint, L"暂无已记录地址", row,
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                               DT_NOPREFIX);
+            } else {
+                for (int item = 0; item < g_host_history_count; item++) {
+                    RECT row = host_popup_item_rect(item);
+                    RECT text_rc = row;
+                    int hot = g_host_popup_hover == item;
+
+                    if (hot)
+                        pf_ui_round(buffer.dc, row, pf_ui_px(5),
+                                    pf_theme_cur.panel_hover, PF_COLOR_NONE);
+                    text_rc.left += pf_ui_px(12);
+                    text_rc.right -= pf_ui_px(10);
+                    pf_ui_text(buffer.dc, pf_theme_cur.body_sm,
+                               hot ? pf_theme_cur.text : pf_theme_cur.muted,
+                               g_host_history[item].host, text_rc,
+                               DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                                   DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+            }
+            pf_ui_buffer_end(&buffer, &client);
+        }
+        EndPaint(window, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        int hover = host_popup_item_at(GET_X_LPARAM(lparam),
+                                       GET_Y_LPARAM(lparam));
+        TRACKMOUSEEVENT track;
+
+        if (hover != g_host_popup_hover) {
+            g_host_popup_hover = hover;
+            InvalidateRect(window, NULL, FALSE);
+        }
+        track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE;
+        track.hwndTrack = window;
+        track.dwHoverTime = 0;
+        TrackMouseEvent(&track);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_host_popup_hover = -1;
+        InvalidateRect(window, NULL, FALSE);
+        return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_LBUTTONDOWN:
+        g_host_popup_pressed = host_popup_item_at(GET_X_LPARAM(lparam),
+                                                  GET_Y_LPARAM(lparam));
+        return 0;
+    case WM_LBUTTONUP: {
+        int item = host_popup_item_at(GET_X_LPARAM(lparam),
+                                      GET_Y_LPARAM(lparam));
+        int pressed = g_host_popup_pressed;
+
+        g_host_popup_pressed = -1;
+        if (pressed >= 0 && pressed == item)
+            host_popup_activate(item);
+        else
+            host_popup_hide();
+        return 0;
+    }
+    case WM_DESTROY:
+        g_host_popup = NULL;
+        return 0;
+    default:
+        return DefWindowProcW(window, message, wparam, lparam);
+    }
+}
+
+/* 功能：在服务器地址输入框下方（空间不足时上方）打开历史地址下拉列表。 */
+static void host_popup_show(void)
+{
+    RECT field = g_field_rect[FIELD_HOST];
+    RECT work;
+    POINT tl;
+    int count = g_host_history_count > 0 ? g_host_history_count : 1;
+    int width;
+    int height;
+    int x, y;
+    HMONITOR monitor;
+    MONITORINFO info;
+    HRGN region;
+
+    if (g_host_popup == NULL) {
+        if (!ensure_popup_class(PF_UI_HOST_CLASS, host_popup_proc,
+                                &g_host_popup_class))
+            return;
+        g_host_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                                       PF_UI_HOST_CLASS, L"", WS_POPUP, 0, 0,
+                                       pf_ui_px(180), pf_ui_px(44), g_window,
+                                       NULL, GetModuleHandleW(NULL), NULL);
+        if (g_host_popup == NULL)
+            return;
+    }
+    if (IsRectEmpty(&field))
+        return;
+    width = field.right - field.left;
+    if (width < pf_ui_px(180))
+        width = pf_ui_px(180);
+    height = pf_ui_px(12) + count * host_popup_item_height();
+    tl.x = field.left;
+    tl.y = field.bottom + pf_ui_px(2);
+    ClientToScreen(g_window, &tl);
+
+    monitor = MonitorFromPoint(tl, MONITOR_DEFAULTTONEAREST);
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info))
+        work = info.rcWork;
+    else
+        work = (RECT){0, 0, GetSystemMetrics(SM_CXSCREEN),
+                      GetSystemMetrics(SM_CYSCREEN)};
+    x = tl.x;
+    y = tl.y;
+    if (y + height > work.bottom)
+        y = tl.y - height - pf_ui_px(4);
+    if (x + width > work.right)
+        x = work.right - width;
+    if (x < work.left)
+        x = work.left;
+    if (y < work.top)
+        y = work.top;
+
+    g_host_popup_hover = -1;
+    g_host_popup_pressed = -1;
+    SetWindowPos(g_host_popup, HWND_TOPMOST, x, y, width, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    region = CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                pf_ui_px(8), pf_ui_px(8));
+    if (region != NULL)
+        SetWindowRgn(g_host_popup, region, TRUE);
+    InvalidateRect(g_host_popup, NULL, FALSE);
+}
+
+/* 功能：切换服务器地址下拉列表的显示状态。 */
+static void host_popup_toggle(void)
+{
+    if (g_host_popup != NULL && IsWindowVisible(g_host_popup))
+        host_popup_hide();
+    else
+        host_popup_show();
+}
+
+/* ---------------------------------------------------------------- */
 /* Close confirmation                                               */
 /* ---------------------------------------------------------------- */
 
@@ -4177,6 +4543,9 @@ static void ui_click_release(pf_hit_id id)
         g_focus = FIELD_PASSWORD;
         field_reset_blink();
         break;
+    case HIT_HOST_DROPDOWN:
+        host_popup_toggle();
+        break;
     case HIT_CONNECT:
         ui_primary_action();
         break;
@@ -4374,7 +4743,8 @@ static void hover_invalidate(pf_hit_id id)
         InvalidateRect(g_window, &g_layout.rules, FALSE);
     else if (hit_in_console(id))
         InvalidateRect(g_window, &g_layout.console, FALSE);
-    else if (hit_is_field(id) || id == HIT_AUTH_KEY || id == HIT_AUTH_PASS ||
+    else if (hit_is_field(id) || id == HIT_HOST_DROPDOWN ||
+             id == HIT_AUTH_KEY || id == HIT_AUTH_PASS ||
              id == HIT_BROWSE || id == HIT_EYE || id == HIT_CONNECT)
         InvalidateRect(g_window, &g_layout.rail_card1, FALSE);
 }
@@ -4426,6 +4796,9 @@ static void ui_mouse_down(int x, int y)
 
     if (g_menu_window != NULL)
         menu_hide();
+    if (id != HIT_HOST_DROPDOWN && g_host_popup != NULL &&
+        IsWindowVisible(g_host_popup))
+        host_popup_hide();
 
     g_session_focus = PtInRect(&g_session_view, (POINT){x, y}) ||
                       PtInRect(&g_session_scroll_track, (POINT){x, y});
@@ -4621,6 +4994,7 @@ static void ui_poll(void)
     previous_rows = g_snap.rule_total;
     snprintf(previous_detail, sizeof(previous_detail), "%s", g_snap.detail);
     pf_app_get_snapshot(&next);
+    host_history_update(&next);
     if (g_snap.terminal_generation != next.terminal_generation) {
         ui_terminal_clear_selection();
         g_term_high_surrogate = 0;
@@ -4972,6 +5346,12 @@ static void draw_connection_page(HDC dc)
              y + pf_ui_px(50));
     hit_add(HIT_HOST, input);
     draw_field(dc, input, FIELD_HOST, L"例如 192.168.1.10");
+    {
+        RECT arrow = host_dropdown_rect(input);
+
+        hit_add(HIT_HOST_DROPDOWN, arrow);
+        draw_host_dropdown(dc, input, g_hover == HIT_HOST_DROPDOWN);
+    }
     rect_set(&input, right - port_w, y + pf_ui_px(18), right, y + pf_ui_px(50));
     hit_add(HIT_PORT, input);
     draw_field(dc, input, FIELD_PORT, L"22");
@@ -5209,11 +5589,7 @@ static void draw_hero(HDC dc)
 
     pf_ui_card(dc, g_layout.hero, 1);
 
-    _snwprintf(endpoint, 320, L"%ls:%ls", g_host[0] != L'\0'
-                                              ? g_host
-                                              : L"127.0.0.1",
-               g_port[0] != L'\0' ? g_port : L"22");
-    endpoint[319] = L'\0';
+    pf_ui_format_endpoint(g_host, g_port, endpoint, 320);
     switch (g_snap.state) {
     case PF_APP_CONNECTING:
         title = L"正在连接";
@@ -7194,6 +7570,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
     case WM_SIZE:
         ui_terminal_clear_selection();
         menu_hide();
+        host_popup_hide();
         toast_hide();
         g_row_hover = -1;
         layout_window();
@@ -7208,6 +7585,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     case WM_MOVE:
         menu_hide();
+        host_popup_hide();
         toast_hide();
         return 0;
     case WM_TIMER:
@@ -7226,6 +7604,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
         return 0;
     case WM_KILLFOCUS:
         menu_hide();
+        host_popup_hide();
         g_caret_on = 0;
         g_field_high_surrogate = 0;
         g_field_drag = FIELD_NONE;
@@ -7556,6 +7935,7 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             return 0;
         }
         if (g_focus != FIELD_NONE) {
+            host_popup_hide();
             ui_edit_char((wchar_t)wparam);
             return 0;
         }
@@ -7582,6 +7962,23 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             g_session_scroll = clamp_int(g_session_scroll, 0, g_session_scroll_max);
             ui_invalidate(&g_layout.session_details);
             return 0;
+        }
+        if (g_host_popup != NULL && IsWindowVisible(g_host_popup)) {
+            if (wparam == VK_ESCAPE) {
+                host_popup_hide();
+                return 0;
+            }
+            if (wparam == VK_RETURN) {
+                if (g_host_popup_hover >= 0)
+                    host_popup_activate(g_host_popup_hover);
+                else
+                    host_popup_hide();
+                return 0;
+            }
+            if (wparam == VK_DOWN || wparam == VK_UP) {
+                host_popup_step(wparam == VK_DOWN ? 1 : -1);
+                return 0;
+            }
         }
         if (g_rule_tab == 4 && g_socks_focus == SOCKS_FIELD_NONE &&
             g_focus == FIELD_NONE &&
@@ -7668,6 +8065,10 @@ LRESULT CALLBACK pf_ui_window_proc(HWND window, UINT message, WPARAM wparam,
             ui_terminal_send_key(wparam);
             if (wparam >= VK_F1 && wparam <= VK_F12)
                 return DefWindowProcW(window, message, wparam, lparam);
+            return 0;
+        }
+        if (g_focus == FIELD_HOST && wparam == VK_F4) {
+            host_popup_toggle();
             return 0;
         }
         if (g_focus != FIELD_NONE && (GetKeyState(VK_CONTROL) & 0x8000)) {
