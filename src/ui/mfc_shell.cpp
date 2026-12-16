@@ -6,7 +6,7 @@
  * from PF_UI_WINDOW_CLASS with pf_ui_window_proc, now a child of the frame.
  *
  * This file only owns:
- *   - CWinApp and the single-instance check shared with src/main.c
+ *   - CWinApp
  *   - the frame window: minimum size, child sizing, focus and DPI hand-off
  *   - the close confirmation bridge (the dialog itself lives in ui_main.c)
  *
@@ -21,50 +21,6 @@
 #include "ui_main.h"
 
 #define PF_ID_ICON 101
-
-namespace {
-
-HANDLE g_mutex;
-
-/* 功能：单实例检查，规则与 src/main.c 相同：第二个实例负责唤起第一个实例。
-   由于 AfxRegisterWndClass 自动生成框架类名，这里按标题（两个外壳都使用
-   PF_UI_WINDOW_TITLE）查找框架窗口，并兼容按旧窗口类名查找已运行的 Win32 实例。 */
-int claim_single_instance(void)
-{
-    HANDLE mutex =
-        CreateMutexW(NULL, FALSE, L"Local\\PortFwd.SingleInstance");
-    HWND existing = NULL;
-    int attempt;
-
-    if (mutex == NULL)
-        return -1;
-    if (GetLastError() != ERROR_ALREADY_EXISTS) {
-        g_mutex = mutex;
-        return 1;
-    }
-
-    for (attempt = 0; attempt < 40 && existing == NULL; attempt++) {
-        existing = FindWindowW(NULL, PF_UI_WINDOW_TITLE);
-        if (existing == NULL)
-            existing = FindWindowW(PF_UI_WINDOW_CLASS, NULL);
-        if (existing == NULL)
-            Sleep(50);
-    }
-    if (existing != NULL) {
-        HWND ui = FindWindowExW(existing, NULL, PF_UI_WINDOW_CLASS, NULL);
-
-        AllowSetForegroundWindow(ASFW_ANY);
-        if (IsIconic(existing))
-            ShowWindow(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
-        if (ui != NULL)
-            PostMessageW(ui, PF_WM_APP_RESTORE, 0, 0);
-    }
-    CloseHandle(mutex);
-    return 0;
-}
-
-} /* namespace */
 
 class CMainFrame : public CFrameWnd
 {
@@ -178,12 +134,11 @@ class CMfcShellApp : public CWinApp
 {
 public:
     BOOL InitInstance() override;
-    int ExitInstance() override;
 };
 
 CMfcShellApp theApp;
 
-/* 功能：应用入口：单实例检查、注册界面窗口类、按 DPI 计算尺寸、创建主框架、
+/* 功能：应用入口：注册界面窗口类、按 DPI 计算尺寸、创建主框架、
    初始化应用层并显示窗口。 */
 BOOL CMfcShellApp::InitInstance()
 {
@@ -196,9 +151,6 @@ BOOL CMfcShellApp::InitInstance()
     LPCTSTR frame_class;
     UINT dpi;
     RECT rc;
-
-    if (claim_single_instance() == 0)
-        return FALSE;
 
     InitCommonControlsEx(&icc);
     if (!CWinApp::InitInstance())
@@ -276,14 +228,4 @@ BOOL CMfcShellApp::InitInstance()
                  "主窗口已启动，DPI=%u，默认尺寸 1200×740（超出工作区时收缩），最小尺寸 1000×660",
                  (unsigned)(dpi != 0 ? dpi : 96));
     return TRUE;
-}
-
-/* 功能：退出时关闭并清零单实例互斥量句柄。 */
-int CMfcShellApp::ExitInstance()
-{
-    if (g_mutex != NULL) {
-        CloseHandle(g_mutex);
-        g_mutex = NULL;
-    }
-    return CWinApp::ExitInstance();
 }

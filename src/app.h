@@ -18,7 +18,7 @@ extern "C" {
  *
  *   PF_WM_APP_LOG     wParam = pf_log_level, lParam = wchar_t * (freed by UI)
  *   PF_WM_APP_TERM    wParam = pf_term_kind; raw bytes use pf_term_packet *
- *   PF_WM_APP_RESTORE posted by a second instance to raise the first window
+ *   PF_WM_APP_RESTORE restores and raises the main window
  *
  * Threading: the GUI thread only calls pf_app_*; this module owns the
  * pf_config and the pf_forward_manager on its control thread. Snapshots are

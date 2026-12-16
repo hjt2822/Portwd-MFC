@@ -8,37 +8,7 @@
 
 #define PF_ID_ICON 101
 
-static HANDLE g_mutex;
-
-/* 功能：单实例检查：本进程获得实例权返回 1，已向另一实例发送唤醒消息返回 0，互斥量创建失败返回 -1。 */
-static int claim_single_instance(void)
-{
-    HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\PortFwd.SingleInstance");
-    HWND existing = NULL;
-    int attempt;
-
-    if (mutex == NULL)
-        return -1;
-    if (GetLastError() != ERROR_ALREADY_EXISTS) {
-        g_mutex = mutex;
-        return 1;
-    }
-
-    /* The first instance may still be creating its window. */
-    for (attempt = 0; attempt < 40 && existing == NULL; attempt++) {
-        existing = FindWindowW(PF_UI_WINDOW_CLASS, NULL);
-        if (existing == NULL)
-            Sleep(50);
-    }
-    if (existing != NULL) {
-        AllowSetForegroundWindow(ASFW_ANY);
-        PostMessageW(existing, PF_WM_APP_RESTORE, 0, 0);
-    }
-    CloseHandle(mutex);
-    return 0;
-}
-
-/* 功能：程序入口：执行单实例检查、按 DPI 计算窗口尺寸、注册窗口类并创建主窗口，随后进入消息循环。 */
+/* 功能：程序入口：按 DPI 计算窗口尺寸、注册窗口类并创建主窗口，随后进入消息循环。 */
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
                     int show)
 {
@@ -48,16 +18,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
     MSG message;
     HDC screen;
     RECT rc;
-    int claim;
     UINT dpi;
     int result = 0;
 
     (void)previous;
     (void)command_line;
-
-    claim = claim_single_instance();
-    if (claim == 0)
-        return 0;
 
     InitCommonControlsEx(&icc);
 
@@ -130,7 +95,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
         result = (int)message.wParam;
 
 done:
-    if (g_mutex != NULL)
-        CloseHandle(g_mutex);
     return result;
 }
